@@ -1,0 +1,10 @@
+# Nunca versionar arquivos originais do jogo nem derivados deles
+*.gba
+*.nds
+*.sav
+*.srm
+/roms/
+/build/
+/assets/extracted/
+/research/refs/
+/research/out/
