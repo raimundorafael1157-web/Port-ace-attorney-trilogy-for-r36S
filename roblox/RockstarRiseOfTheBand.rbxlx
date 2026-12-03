@@ -1,0 +1,3524 @@
+<roblox version="4">
+<Item class="Workspace" referent="RBX00000015"><Properties><string name="Name">Workspace</string></Properties></Item>
+<Item class="ReplicatedStorage" referent="RBX00000016"><Properties><string name="Name">ReplicatedStorage</string></Properties><Item class="Folder" referent="RBX00000004"><Properties><string name="Name">Shared</string></Properties><Item class="ModuleScript" referent="RBX00000001"><Properties><string name="Name">Chart</string><ProtectedString name="Source"><![CDATA[-- Gerador de mapa de notas e simulador de pontuação.
+-- Código puro (sem APIs do Roblox): o cliente usa para desenhar/mostrar e o servidor usa
+-- o MESMO cálculo para validar e pontuar (o cliente não decide a própria pontuação).
+local Config = require(script.Parent.Config)
+
+local Chart = {}
+Chart.HIT_WINDOW = 0.1 -- segundos para cada lado da nota
+Chart.OD_DRAIN = 0.075 -- quanto de Overdrive gasta por segundo
+
+-- gerador pseudoaleatório determinístico (igual no cliente e no servidor)
+local function rng(seed)
+	local s = (seed * 9301 + 49297) % 2147483647
+	if s <= 0 then
+		s = s + 2147483646
+	end
+	return function()
+		s = (s * 16807) % 2147483647
+		return (s - 1) / 2147483646
+	end
+end
+Chart.rng = rng
+
+local function clamp(v, a, b)
+	if v < a then
+		return a
+	elseif v > b then
+		return b
+	end
+	return v
+end
+
+local STEPS = { -2, -1, -1, 0, 1, 1, 2 }
+
+-- song: entrada de Config.Songs; diffIndex 1..4; roleIndex 1..5
+function Chart.generate(song, diffIndex, roleIndex)
+	local D = Config.Difficulties[diffIndex] or Config.Difficulties[1]
+	local role = Config.Roles[roleIndex] or Config.Roles[1]
+	local r = rng(song.seed * 7 + roleIndex * 131 + diffIndex * 17)
+	local beat = 60 / song.bpm
+	local lanes, grid = D.lanes, D.grid
+	local dens = math.min(0.95, D.dens * role.dens)
+	local first = song.offset + 4 * beat
+	local last = song.offset + song.length - 2 * beat
+	local bars = math.max(2, math.floor((last - first) / (4 * beat)))
+	local notes = {}
+	local lane = math.floor(lanes / 2)
+
+	local function add(t, ln, bar)
+		local ph = math.floor(bar / 2)
+		table.insert(notes, { t = t, lane = ln, bar = bar, ph = ph, star = (ph % 3 == 2) })
+	end
+
+	local sections = math.ceil(bars / 8)
+	for sec = 0, sections - 1 do
+		local riff = {}
+		for st = 0, 31, grid do
+			if st == 0 or r() < dens then
+				lane = clamp(lane + STEPS[math.floor(r() * #STEPS) + 1], 0, lanes - 1)
+				table.insert(riff, { st = st, lane = lane, chord = r() < D.chord })
+			end
+		end
+		for rep = 0, 3 do
+			local bar0 = sec * 8 + rep * 2
+			if bar0 < bars then
+				for _, n in ipairs(riff) do
+					local bar = bar0 + math.floor(n.st / 16)
+					if bar < bars then
+						local ln = n.lane
+						if rep == 3 and r() < 0.5 then
+							ln = clamp(ln + (r() < 0.5 and -1 or 1), 0, lanes - 1)
+						end
+						local t = first + (bar0 * 16 + n.st) * beat / 4
+						add(t, ln, bar)
+						if n.chord then
+							local l2 = (ln + 2 < lanes) and (ln + 2) or (ln - 2)
+							if l2 >= 0 then
+								add(t, l2, bar)
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+	-- acorde final
+	local tEnd = first + bars * 4 * beat
+	add(tEnd, 0, -1)
+	add(tEnd, math.min(2, lanes - 1), -1)
+	notes[#notes].star, notes[#notes - 1].star = false, false
+
+	table.sort(notes, function(a, b)
+		if a.t ~= b.t then
+			return a.t < b.t
+		end
+		return a.lane < b.lane
+	end)
+
+	local starCount = {}
+	for _, n in ipairs(notes) do
+		if n.star then
+			starCount[n.ph] = (starCount[n.ph] or 0) + 1
+		end
+	end
+	return {
+		notes = notes,
+		lanes = lanes,
+		beat = beat,
+		first = first,
+		endT = tEnd + 2 * beat,
+		starCount = starCount,
+		total = #notes,
+		lead = D.speed, -- segundos que a nota leva para descer a pista
+		window = Chart.HIT_WINDOW,
+	}
+end
+
+-- Simula a apresentação até o instante upTo (segundos de música).
+-- hits: tabela [índice da nota] = true; od: lista crescente de instantes em que o Overdrive foi acionado.
+-- drain: multiplicador de quanto um erro derruba o desempenho.
+function Chart.simulate(c, hits, od, upTo, drain)
+	drain = drain or 1
+	local st = { score = 0, combo = 0, maxCombo = 0, hits = 0, misses = 0, meter = 0.6, energy = 0, odUntil = -1, failed = false, failAt = nil, mult = 1 }
+	local phHit, phFail = {}, {}
+	local oi = 1
+	local W = c.window
+
+	local function activate(t)
+		if t >= st.odUntil and st.energy >= 0.5 then
+			st.odUntil = t + st.energy / Chart.OD_DRAIN
+			st.energy = 0
+		end
+	end
+
+	for i, n in ipairs(c.notes) do
+		while od[oi] and od[oi] <= n.t and od[oi] <= upTo do
+			activate(od[oi])
+			oi = oi + 1
+		end
+		local hit = hits[i] == true
+		local missed = (not hit) and (n.t + W < upTo)
+		if hit then
+			st.combo = st.combo + 1
+			if st.combo > st.maxCombo then
+				st.maxCombo = st.combo
+			end
+			st.mult = math.min(4, 1 + math.floor(st.combo / 10))
+			local active = n.t < st.odUntil
+			st.score = st.score + 50 * st.mult * (active and 2 or 1)
+			st.meter = math.min(1, st.meter + 0.025)
+			st.hits = st.hits + 1
+			if n.star then
+				phHit[n.ph] = (phHit[n.ph] or 0) + 1
+				if not phFail[n.ph] and phHit[n.ph] == c.starCount[n.ph] then
+					st.energy = math.min(1, st.energy + 0.25)
+				end
+			end
+		elseif missed then
+			st.combo = 0
+			st.mult = 1
+			st.misses = st.misses + 1
+			st.meter = st.meter - 0.065 * drain
+			if n.star then
+				phFail[n.ph] = true
+			end
+			if st.meter <= 0 then
+				st.meter = 0
+				if not st.failed then
+					st.failed = true
+					st.failAt = n.t
+				end
+			end
+		end
+	end
+	while od[oi] and od[oi] <= upTo do
+		activate(od[oi])
+		oi = oi + 1
+	end
+	st.odActive = upTo < st.odUntil
+	if st.odActive then
+		st.energyShown = (st.odUntil - upTo) * Chart.OD_DRAIN
+	else
+		st.energyShown = st.energy
+	end
+	st.accuracy = c.total > 0 and st.hits / c.total or 0
+	return st
+end
+
+function Chart.stars(acc)
+	if acc >= 0.95 then
+		return 5
+	elseif acc >= 0.85 then
+		return 4
+	elseif acc >= 0.7 then
+		return 3
+	elseif acc >= 0.5 then
+		return 2
+	end
+	return 1
+end
+
+-- O servidor só aceita um acerto se ele chegar depois da nota existir e dentro de uma tolerância de rede.
+function Chart.validHit(c, index, songTimeAtServer, already)
+	local n = c.notes[index]
+	if not n or already[index] then
+		return false
+	end
+	return songTimeAtServer >= n.t - c.window - 0.05 and songTimeAtServer <= n.t + 3
+end
+
+return Chart
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="RBX00000002"><Properties><string name="Name">Config</string><ProtectedString name="Source"><![CDATA[-- Configuração central do jogo: músicas, locais, papéis na banda, missões e monetização.
+-- Edite aqui para trocar músicas (IDs da biblioteca do Roblox), preços e recompensas.
+local Config = {}
+
+Config.BLOCK = 140 -- tamanho de um quarteirão (studs), ruas entre eles
+Config.ROAD = 28
+
+-- MÚSICAS
+-- soundId: cole o ID de uma faixa da biblioteca do Roblox (Toolbox > Creator Store > Áudio > Música).
+--          Formato "rbxassetid://123456". Enquanto estiver "", o jogo toca um metrônomo.
+-- bpm:     andamento da faixa (aparece na página da faixa ou use um app de "tap tempo").
+-- offset:  segundos até a primeira batida forte da faixa.
+-- length:  quanto da faixa o show usa (segundos).
+-- d:       dificuldade base 1..5 (multiplica a recompensa). fans: fãs para desbloquear.
+Config.Songs = {
+	{ id = "s1", name = "Primeiro Acorde", soundId = "", bpm = 96, offset = 0, length = 50, d = 1, fans = 0, seed = 11 },
+	{ id = "s2", name = "Asfalto Quente", soundId = "", bpm = 104, offset = 0, length = 55, d = 1, fans = 0, seed = 23 },
+	{ id = "s3", name = "Neon na Chuva", soundId = "", bpm = 112, offset = 0, length = 60, d = 2, fans = 40, seed = 37 },
+	{ id = "s4", name = "Ônibus das Seis", soundId = "", bpm = 120, offset = 0, length = 60, d = 3, fans = 120, seed = 41 },
+	{ id = "s5", name = "Cabo Desencapado", soundId = "", bpm = 128, offset = 0, length = 65, d = 4, fans = 300, seed = 53 },
+	{ id = "s6", name = "Microfonia", soundId = "", bpm = 138, offset = 0, length = 70, d = 5, fans = 700, seed = 71 },
+}
+
+-- Dificuldade pessoal (cada jogador escolhe a sua; serve para bandas com níveis diferentes)
+Config.Difficulties = {
+	{ name = "Fácil", lanes = 3, grid = 4, dens = 0.75, chord = 0, speed = 1.9, mult = 0.8 },
+	{ name = "Médio", lanes = 4, grid = 2, dens = 0.45, chord = 0, speed = 1.7, mult = 1.0 },
+	{ name = "Difícil", lanes = 5, grid = 2, dens = 0.6, chord = 0.1, speed = 1.5, mult = 1.25 },
+	{ name = "Expert", lanes = 5, grid = 2, dens = 0.8, chord = 0.2, speed = 1.3, mult = 1.5 },
+}
+
+-- Papéis na banda (o fundador começa na guitarra)
+Config.Roles = {
+	{ id = "guitar", name = "Guitarra", dens = 1.0 },
+	{ id = "bass", name = "Baixo", dens = 0.8 },
+	{ id = "drums", name = "Bateria", dens = 1.15 },
+	{ id = "vocal", name = "Vocal", dens = 0.7 },
+	{ id = "gtr2", name = "2ª Guitarra", dens = 0.9 },
+}
+Config.MAX_BAND = 5
+
+-- LOCAIS DE SHOW. block = quarteirão (i,j). kind: "plaza" (palco ao ar livre) ou "hall" (casa com palco).
+-- cooldown: segundos até a mesma banda poder tocar ali de novo.
+Config.Venues = {
+	praca = { name = "Praça Central", kind = "plaza", block = { 0, 0 }, fans = 0, rep = 0, members = 1, pay = 20, fansGain = 6, repGain = 1, crowd = 10, cooldown = 0, color = Color3.fromRGB(93, 187, 99) },
+	bar = { name = "Bar do Zé", kind = "hall", block = { 1, 0 }, fans = 15, rep = 0, members = 1, pay = 75, fansGain = 22, repGain = 3, crowd = 16, cooldown = 300, color = Color3.fromRGB(255, 210, 63) },
+	pub = { name = "Pub Ferro Velho", kind = "hall", block = { 1, 1 }, fans = 60, rep = 8, members = 1, pay = 150, fansGain = 45, repGain = 4, crowd = 22, cooldown = 420, color = Color3.fromRGB(201, 209, 217) },
+	neon = { name = "Casa de Shows Neon", kind = "hall", block = { 0, 1 }, fans = 250, rep = 25, members = 1, pay = 420, fansGain = 120, repGain = 6, crowd = 30, cooldown = 600, color = Color3.fromRGB(255, 43, 214) },
+}
+Config.VenueOrder = { "praca", "bar", "pub", "neon" }
+Config.HOME_BLOCK = { -1, 0 }
+
+-- MISSÕES (optional = não trava a progressão; missões de multiplayer são opcionais)
+Config.Missions = {
+	{ id = "m1", name = "Tocar na Praça Central pela primeira vez", money = 15 },
+	{ id = "m2", name = "Fazer o primeiro show no Bar do Zé", money = 40 },
+	{ id = "m3", name = "Alcançar 100 fãs", money = 80 },
+	{ id = "m4", name = "Tocar no Pub Ferro Velho", money = 120 },
+	{ id = "m5", name = "Alcançar 500 fãs", money = 200 },
+	{ id = "m6", name = "Lotar a Casa de Shows Neon", money = 400 },
+	{ id = "mb1", name = "Fazer um show com uma banda de amigos", money = 100, optional = true },
+}
+
+-- MONETIZAÇÃO (veja docs/MONETIZACAO.md). Deixe id = 0 para desativar.
+-- Crie os passes/produtos no Creator Hub e cole os IDs aqui.
+Config.Monetization = {
+	GamePasses = {
+		VIP = { id = 0, name = "Palco VIP", desc = "Luzes douradas e pirotecnia nos seus shows + etiqueta VIP. Só visual." },
+	},
+	Products = {
+		-- Exemplo de produto consumível (cosmético de uso único):
+		CONFETE = { id = 0, name = "Chuva de confete", desc = "Confete no palco no seu próximo show." },
+	},
+}
+
+return Config
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="RBX00000003"><Properties><string name="Name">Rules</string><ProtectedString name="Source"><![CDATA[-- Regras de progressão e economia (código puro, testável fora do Roblox).
+local Config = require(script.Parent.Config)
+local Chart = require(script.Parent.Chart)
+
+local Rules = {}
+
+function Rules.defaultProfile()
+	return {
+		v = 1,
+		money = 60,
+		fans = 0,
+		rep = 0,
+		xp = 0,
+		diff = 1,
+		best = {}, -- melhores estrelas por local
+		cool = {}, -- último show por local (os.time)
+		busk = { n = 0, t = 0 },
+		missions = {},
+		stats = { gigs = 0, busks = 0, bandGigs = 0, earned = 0 },
+		bandName = "",
+		purchases = {}, -- recibos já processados (monetização)
+	}
+end
+
+-- completa campos que faltarem em saves antigos
+function Rules.migrate(p)
+	local d = Rules.defaultProfile()
+	for k, v in pairs(d) do
+		if p[k] == nil then
+			p[k] = v
+		end
+	end
+	for k, v in pairs(d.stats) do
+		if p.stats[k] == nil then
+			p.stats[k] = v
+		end
+	end
+	return p
+end
+
+function Rules.skill(xp)
+	return math.min(10, 1 + math.floor(math.sqrt(xp / 40)))
+end
+
+function Rules.song(id)
+	for _, s in ipairs(Config.Songs) do
+		if s.id == id then
+			return s
+		end
+	end
+	return nil
+end
+
+function Rules.songUnlocked(song, fans)
+	return fans >= song.fans
+end
+
+-- pode marcar show? (verifica o perfil de quem marca: o líder ou o jogador solo)
+function Rules.canBook(venueId, profile, now)
+	local v = Config.Venues[venueId]
+	if not v then
+		return false, "Local inválido."
+	end
+	if profile.fans < v.fans then
+		return false, ("Precisa de %d fãs."):format(v.fans)
+	end
+	if profile.rep < v.rep then
+		return false, ("Precisa de reputação %d."):format(v.rep)
+	end
+	local last = profile.cool[venueId]
+	if last and v.cooldown > 0 and now - last < v.cooldown then
+		return false, ("O dono pediu para voltar em %d s."):format(math.ceil(v.cooldown - (now - last)))
+	end
+	return true
+end
+
+-- results: lista de { acc, hits, stars, failed, diff, profile } (um por músico)
+-- devolve lista de recompensas { money, fans, rep, xp, lines } na mesma ordem
+function Rules.reward(venueId, song, results, bandFailed, now)
+	local v = Config.Venues[venueId]
+	local n = #results
+	local sum = 0
+	for _, r in ipairs(results) do
+		sum = sum + r.acc
+	end
+	local bandAcc = n > 0 and sum / n or 0
+	local out = {}
+	for _, r in ipairs(results) do
+		local D = Config.Difficulties[r.diff] or Config.Difficulties[1]
+		local p = r.profile
+		local money, fans, rep
+		local lines = {}
+		if bandFailed or r.failed then
+			money, fans, rep = 0, -math.floor(v.fansGain * 0.3), -2
+			table.insert(lines, { "Cachê", "a galera vaiou: nada" })
+		else
+			local base = v.pay * (0.55 + 0.15 * song.d)
+			local total = base * (0.25 + bandAcc) * (1 + 0.2 * (n - 1))
+			money = total / n * D.mult
+			if venueId == "praca" then
+				local b = p.busk
+				if now - b.t > 1200 then
+					b.n = 0
+				end
+				money = money * (0.7 ^ b.n)
+				table.insert(lines, { "Gorjetas no chapéu", "" })
+			else
+				table.insert(lines, { "Cachê" .. (n > 1 and " (dividido)" or ""), "" })
+			end
+			fans = v.fansGain * (0.2 + r.acc) * (0.7 + 0.15 * song.d) * D.mult * (1 + 0.1 * (n - 1))
+			rep = v.repGain * (r.stars - 2.5) / 2.5
+			if rep > 0 then
+				rep = rep * (1 - p.rep / 130)
+			end
+			money = math.floor(money + 0.5)
+			fans = math.floor(fans + 0.5)
+			rep = math.floor(rep * 10 + 0.5) / 10
+			lines[1][2] = "$" .. money
+		end
+		local xp = math.floor(r.hits * (0.4 + 0.2 * song.d))
+		table.insert(lines, { "Fãs", (fans >= 0 and "+" or "") .. fans })
+		table.insert(lines, { "Reputação", (rep >= 0 and "+" or "") .. rep })
+		table.insert(lines, { "Experiência", "+" .. xp .. " xp" })
+		table.insert(out, { money = money, fans = fans, rep = rep, xp = xp, lines = lines })
+	end
+	return out
+end
+
+function Rules.apply(p, venueId, rw, stars, failed, isBand, now)
+	p.money = p.money + rw.money
+	p.fans = math.max(0, p.fans + rw.fans)
+	p.rep = math.max(0, math.min(100, p.rep + rw.rep))
+	p.xp = p.xp + rw.xp
+	p.stats.earned = p.stats.earned + math.max(0, rw.money)
+	if venueId == "praca" then
+		p.stats.busks = p.stats.busks + 1
+		p.busk.n = p.busk.n + 1
+		p.busk.t = now
+	else
+		p.stats.gigs = p.stats.gigs + 1
+	end
+	if isBand and not failed then
+		p.stats.bandGigs = p.stats.bandGigs + 1
+	end
+	if not failed then
+		p.best[venueId] = math.max(p.best[venueId] or 0, stars)
+	end
+end
+
+local CHECK = {
+	m1 = function(p) return p.stats.busks >= 1 end,
+	m2 = function(p) return (p.best.bar or 0) > 0 end,
+	m3 = function(p) return p.fans >= 100 end,
+	m4 = function(p) return (p.best.pub or 0) > 0 end,
+	m5 = function(p) return p.fans >= 500 end,
+	m6 = function(p) return (p.best.neon or 0) > 0 end,
+	mb1 = function(p) return p.stats.bandGigs >= 1 end,
+}
+
+-- marca missões cumpridas, paga a recompensa e devolve as novas
+function Rules.checkMissions(p)
+	local done = {}
+	for _, m in ipairs(Config.Missions) do
+		if not p.missions[m.id] and CHECK[m.id] and CHECK[m.id](p) then
+			p.missions[m.id] = true
+			p.money = p.money + (m.money or 0)
+			table.insert(done, m)
+		end
+	end
+	return done
+end
+
+function Rules.objective(p)
+	for _, m in ipairs(Config.Missions) do
+		if not m.optional and not p.missions[m.id] then
+			return m.name
+		end
+	end
+	return "Vocês dominaram a cidade! Novos palcos chegam na próxima atualização."
+end
+
+Rules.stars = Chart.stars
+return Rules
+]]></ProtectedString></Properties></Item>
+</Item>
+</Item>
+<Item class="ServerScriptService" referent="RBX00000017"><Properties><string name="Name">ServerScriptService</string></Properties><Item class="Folder" referent="RBX0000000D"><Properties><string name="Name">Server</string></Properties><Item class="ModuleScript" referent="RBX00000005"><Properties><string name="Name">Bands</string><ProtectedString name="Source"><![CDATA[-- Bandas multiplayer (opcionais). Quem não tem banda toca sozinho, como uma banda de uma pessoa.
+local Players = game:GetService("Players")
+local TextService = game:GetService("TextService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Config = require(ReplicatedStorage.Shared.Config)
+local Remotes = require(script.Parent.Remotes)
+
+local Bands = { bands = {}, of = {}, invites = {}, busy = nil }
+local nextId = 0
+
+local function notify(p, msg)
+	Remotes.Notify:FireClient(p, msg)
+end
+
+function Bands.get(p)
+	local id = Bands.of[p]
+	return id and Bands.bands[id] or nil
+end
+
+-- lista de músicos que sobem ao palco quando este jogador marca um show
+function Bands.members(p)
+	local b = Bands.get(p)
+	if not b then
+		return { { player = p, role = "guitar" } }
+	end
+	return b.members
+end
+
+function Bands.name(p)
+	local b = Bands.get(p)
+	return b and b.name or p.DisplayName
+end
+
+local function freeRole(b)
+	for _, r in ipairs(Config.Roles) do
+		local taken = false
+		for _, m in ipairs(b.members) do
+			if m.role == r.id then
+				taken = true
+			end
+		end
+		if not taken then
+			return r.id
+		end
+	end
+	return nil
+end
+
+local function tag(p, text)
+	local char = p.Character
+	local head = char and char:FindFirstChild("Head")
+	if not head then
+		return
+	end
+	local old = head:FindFirstChild("BandTag")
+	if old then
+		old:Destroy()
+	end
+	if not text then
+		return
+	end
+	local bb = Instance.new("BillboardGui")
+	bb.Name = "BandTag"
+	bb.Size = UDim2.fromOffset(200, 26)
+	bb.StudsOffset = Vector3.new(0, 3.2, 0)
+	bb.MaxDistance = 80
+	bb.AlwaysOnTop = false
+	local t = Instance.new("TextLabel")
+	t.Size = UDim2.fromScale(1, 1)
+	t.BackgroundTransparency = 1
+	t.Font = Enum.Font.Bangers
+	t.TextScaled = true
+	t.TextColor3 = Color3.fromRGB(255, 210, 63)
+	t.TextStrokeTransparency = 0.3
+	t.Text = text
+	t.Parent = bb
+	bb.Parent = head
+end
+Bands.tag = function(p)
+	local b = Bands.get(p)
+	tag(p, b and b.name or nil)
+end
+
+local function broadcast(b)
+	local list = {}
+	for _, m in ipairs(b.members) do
+		table.insert(list, { userId = m.player.UserId, name = m.player.DisplayName, role = m.role })
+	end
+	for _, m in ipairs(b.members) do
+		Remotes.BandUpdate:FireClient(m.player, { id = b.id, name = b.name, leader = b.leader.UserId, members = list })
+		tag(m.player, b.name)
+	end
+end
+
+local function filterName(p, name)
+	local ok, res = pcall(function()
+		local r = TextService:FilterStringAsync(name, p.UserId)
+		return r:GetNonChatStringForBroadcastAsync()
+	end)
+	if ok then
+		return res
+	end
+	return nil
+end
+
+function Bands.remove(p)
+	local b = Bands.get(p)
+	if not b then
+		return
+	end
+	for i, m in ipairs(b.members) do
+		if m.player == p then
+			table.remove(b.members, i)
+			break
+		end
+	end
+	Bands.of[p] = nil
+	if p.Parent then
+		Remotes.BandUpdate:FireClient(p, nil)
+		tag(p, nil)
+	end
+	if #b.members == 0 then
+		Bands.bands[b.id] = nil
+		return
+	end
+	if b.leader == p then
+		b.leader = b.members[1].player
+		notify(b.leader, "Você agora é o líder da banda " .. b.name .. ".")
+	end
+	broadcast(b)
+end
+
+local ACTIONS = {}
+function ACTIONS.create(p, name)
+	if Bands.get(p) then
+		return notify(p, "Você já está em uma banda.")
+	end
+	if type(name) ~= "string" then
+		return
+	end
+	name = name:sub(1, 24):gsub("^%s+", ""):gsub("%s+$", "")
+	if #name < 2 then
+		return notify(p, "Escolha um nome com pelo menos 2 letras.")
+	end
+	local safe = filterName(p, name)
+	if not safe then
+		return notify(p, "Não foi possível verificar o nome agora. Tente de novo.")
+	end
+	nextId = nextId + 1
+	local b = { id = nextId, name = safe, leader = p, members = { { player = p, role = "guitar" } } }
+	Bands.bands[b.id] = b
+	Bands.of[p] = b.id
+	broadcast(b)
+	notify(p, "Banda criada: " .. safe .. ". Convide amigos pelo menu Banda!")
+end
+
+function ACTIONS.invite(p, userId)
+	if workspace:GetAttribute("Solo") then
+		return notify(p, "Você está no modo solo.")
+	end
+	local b = Bands.get(p)
+	if not b or b.leader ~= p then
+		return notify(p, "Crie uma banda (ou seja o líder) para convidar.")
+	end
+	local target = type(userId) == "number" and Players:GetPlayerByUserId(userId) or nil
+	if not target or target == p then
+		return
+	end
+	if Bands.get(target) then
+		return notify(p, target.DisplayName .. " já está em uma banda.")
+	end
+	if #b.members >= Config.MAX_BAND then
+		return notify(p, "A banda está completa.")
+	end
+	Bands.invites[target] = { band = b.id, from = p, t = os.clock() }
+	Remotes.BandInvite:FireClient(target, { bandName = b.name, from = p.DisplayName })
+	notify(p, "Convite enviado para " .. target.DisplayName .. ".")
+end
+
+function ACTIONS.accept(p)
+	local inv = Bands.invites[p]
+	Bands.invites[p] = nil
+	if not inv or os.clock() - inv.t > 120 then
+		return notify(p, "O convite expirou.")
+	end
+	local b = Bands.bands[inv.band]
+	if not b or Bands.get(p) then
+		return
+	end
+	if Bands.busy and Bands.busy(p) then
+		return notify(p, "Termine o show atual primeiro.")
+	end
+	local role = freeRole(b)
+	if not role then
+		return notify(p, "A banda já está completa.")
+	end
+	table.insert(b.members, { player = p, role = role })
+	Bands.of[p] = b.id
+	broadcast(b)
+	for _, m in ipairs(b.members) do
+		notify(m.player, p.DisplayName .. " entrou na banda!")
+	end
+end
+
+function ACTIONS.decline(p)
+	local inv = Bands.invites[p]
+	Bands.invites[p] = nil
+	if inv and inv.from.Parent then
+		notify(inv.from, p.DisplayName .. " recusou o convite.")
+	end
+end
+
+function ACTIONS.leave(p)
+	if Bands.busy and Bands.busy(p) then
+		return notify(p, "Não dá para sair da banda no meio do show.")
+	end
+	local b = Bands.get(p)
+	if b then
+		Bands.remove(p)
+		notify(p, "Você saiu da banda. Agora você toca solo.")
+	end
+end
+
+function ACTIONS.kick(p, userId)
+	local b = Bands.get(p)
+	if not b or b.leader ~= p then
+		return
+	end
+	local target = type(userId) == "number" and Players:GetPlayerByUserId(userId) or nil
+	if target and target ~= p and Bands.get(target) == b then
+		if Bands.busy and Bands.busy(target) then
+			return notify(p, "Espere o show acabar.")
+		end
+		Bands.remove(target)
+		notify(target, "Você saiu da banda " .. b.name .. ".")
+	end
+end
+
+function ACTIONS.role(p, roleId)
+	local b = Bands.get(p)
+	if not b or type(roleId) ~= "string" then
+		return
+	end
+	local valid = false
+	for _, r in ipairs(Config.Roles) do
+		if r.id == roleId then
+			valid = true
+		end
+	end
+	if not valid then
+		return
+	end
+	for _, m in ipairs(b.members) do
+		if m.role == roleId and m.player ~= p then
+			return notify(p, "Esse instrumento já tem dono na banda.")
+		end
+	end
+	for _, m in ipairs(b.members) do
+		if m.player == p then
+			m.role = roleId
+		end
+	end
+	broadcast(b)
+end
+
+function Bands.init()
+	Remotes.BandAction.OnServerEvent:Connect(function(p, action, arg)
+		local f = type(action) == "string" and ACTIONS[action] or nil
+		if f then
+			f(p, arg)
+		end
+	end)
+	Players.PlayerRemoving:Connect(function(p)
+		Bands.remove(p)
+		Bands.invites[p] = nil
+	end)
+end
+
+return Bands
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="RBX00000006"><Properties><string name="Name">City</string><ProtectedString name="Source"><![CDATA[-- Constrói a cidade low poly por código: ruas, quarteirões, prédios, parques, casa,
+-- praça com palco e casas de show (com interior, palco, plateia e balcão para marcar show).
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Lighting = game:GetService("Lighting")
+local Config = require(ReplicatedStorage.Shared.Config)
+local Props = require(script.Parent.Props)
+local part, wedge = Props.part, Props.wedge
+
+local City = { venues = {} }
+local B, ROAD = Config.BLOCK, Config.ROAD
+local HALF = (B - ROAD) / 2 -- meia largura útil do quarteirão
+local CURB = 0.6 -- altura da calçada
+local rnd = Random.new(2024)
+
+local C = {
+	asphalt = Color3.fromRGB(46, 44, 48),
+	sidewalk = Color3.fromRGB(141, 136, 128),
+	grass = Color3.fromRGB(79, 107, 57),
+	line = Color3.fromRGB(232, 198, 74),
+	ink = Color3.fromRGB(21, 18, 15),
+	warm = Color3.fromRGB(255, 207, 122),
+	glass = Color3.fromRGB(58, 68, 78),
+}
+local WALLS = { Color3.fromRGB(201, 183, 156), Color3.fromRGB(163, 93, 72), Color3.fromRGB(125, 139, 153), Color3.fromRGB(214, 198, 168), Color3.fromRGB(140, 109, 90), Color3.fromRGB(108, 125, 106), Color3.fromRGB(184, 162, 122) }
+
+local function folder(name, parent)
+	local f = Instance.new("Folder")
+	f.Name = name
+	f.Parent = parent
+	return f
+end
+
+local function setupLighting()
+	Lighting.ClockTime = 17.7
+	Lighting.Brightness = 2
+	Lighting.OutdoorAmbient = Color3.fromRGB(128, 110, 110)
+	Lighting.Ambient = Color3.fromRGB(70, 60, 60)
+	Lighting.FogColor = Color3.fromRGB(184, 112, 78)
+	Lighting.FogStart = 250
+	Lighting.FogEnd = 1100
+	local atm = Instance.new("Atmosphere")
+	atm.Density = 0.3
+	atm.Color = Color3.fromRGB(230, 160, 110)
+	atm.Decay = Color3.fromRGB(110, 70, 90)
+	atm.Glare = 0.4
+	atm.Haze = 1.2
+	atm.Parent = Lighting
+	local bloom = Instance.new("BloomEffect")
+	bloom.Intensity = 0.6
+	bloom.Size = 20
+	bloom.Threshold = 1.6
+	bloom.Parent = Lighting
+end
+
+-- prédio genérico com faixas de janelas (algumas acesas)
+local function building(parent, cx, cz, w, d, h)
+	local col = WALLS[rnd:NextInteger(1, #WALLS)]
+	part(parent, Vector3.new(w, h, d), CFrame.new(cx, CURB + h / 2, cz), col)
+	local floors = math.floor((h - 4) / 10)
+	for f = 1, floors do
+		local y = CURB + f * 10 - 2
+		local lit = rnd:NextNumber() < 0.5
+		local m = lit and Enum.Material.Neon or Enum.Material.Glass
+		local c = lit and C.warm or C.glass
+		part(parent, Vector3.new(w - 4, 3.2, 0.4), CFrame.new(cx, y, cz + d / 2 + 0.2), c, m)
+		part(parent, Vector3.new(w - 4, 3.2, 0.4), CFrame.new(cx, y, cz - d / 2 - 0.2), c, m)
+		part(parent, Vector3.new(0.4, 3.2, d - 4), CFrame.new(cx + w / 2 + 0.2, y, cz), c, m)
+		part(parent, Vector3.new(0.4, 3.2, d - 4), CFrame.new(cx - w / 2 - 0.2, y, cz), c, m)
+	end
+	if h > 40 then
+		part(parent, Vector3.new(6, 4, 6), CFrame.new(cx + w * 0.2, CURB + h + 2, cz - d * 0.2), Color3.fromRGB(107, 107, 112))
+	end
+end
+
+local function genericBlock(parent, cx, cz)
+	if rnd:NextNumber() < 0.2 then
+		part(parent, Vector3.new(B - ROAD - 4, 0.2, B - ROAD - 4), CFrame.new(cx, CURB + 0.1, cz), C.grass, Enum.Material.Grass)
+		for _ = 1, 8 do
+			Props.tree(parent, Vector3.new(cx + rnd:NextNumber(-45, 45), CURB, cz + rnd:NextNumber(-45, 45)), rnd:NextNumber(0.9, 1.3), rnd)
+		end
+		return
+	end
+	for _, q in ipairs({ { -1, -1 }, { 1, -1 }, { -1, 1 }, { 1, 1 } }) do
+		if rnd:NextNumber() < 0.12 then
+			Props.tree(parent, Vector3.new(cx + q[1] * 27, CURB, cz + q[2] * 27), 1.1, rnd)
+		else
+			local w, d = rnd:NextNumber(36, 46), rnd:NextNumber(36, 46)
+			local h = 20 + rnd:NextNumber() ^ 1.6 * 80
+			building(parent, cx + q[1] * 27, cz + q[2] * 27, w, d, h)
+		end
+	end
+end
+
+local function roads(parent)
+	local span = B * 5
+	part(parent, Vector3.new(span + ROAD, 1, span + ROAD), CFrame.new(0, -0.5, 0), C.asphalt, Enum.Material.Asphalt)
+	local g = part(parent, Vector3.new(3000, 1, 3000), CFrame.new(0, -0.6, 0), C.grass, Enum.Material.Grass)
+	g.Name = "Chao"
+	local lines = {}
+	for k = -2, 3 do
+		table.insert(lines, (k - 0.5) * B)
+	end
+	for _, r in ipairs(lines) do
+		for t = -span / 2, span / 2, 18 do
+			local m = ((t % B) + B) % B
+			local nearCross = math.abs(m - B / 2) < 20
+			if not nearCross then
+				part(parent, Vector3.new(0.6, 0.1, 8), CFrame.new(r, 0.05, t), C.line, Enum.Material.Neon).CastShadow = false
+				part(parent, Vector3.new(8, 0.1, 0.6), CFrame.new(t, 0.05, r), C.line, Enum.Material.Neon).CastShadow = false
+			end
+		end
+		-- postes nas esquinas
+		for _, r2 in ipairs(lines) do
+			local base = Vector3.new(r + ROAD / 2 + 2, CURB, r2 + ROAD / 2 + 2)
+			part(parent, Vector3.new(0.6, 16, 0.6), CFrame.new(base + Vector3.new(0, 8, 0)), Color3.fromRGB(58, 58, 64), Enum.Material.Metal)
+			local lamp = part(parent, Vector3.new(2, 0.8, 2), CFrame.new(base + Vector3.new(0, 16.2, 0)), Color3.fromRGB(255, 231, 168), Enum.Material.Neon)
+			local l = Instance.new("PointLight")
+			l.Range = 32
+			l.Brightness = 1.2
+			l.Color = Color3.fromRGB(255, 214, 150)
+			l.Shadows = false
+			l.Parent = lamp
+		end
+	end
+end
+
+local function spotlights(parent, origin, colors, n, width)
+	local list = {}
+	for i = 1, n do
+		local x = -width / 2 + (i - 1) * width / math.max(1, n - 1)
+		local c = colors[(i - 1) % #colors + 1]
+		local fix = part(parent, Vector3.new(1.6, 1.6, 1.6), origin * CFrame.new(x, 0, 0) * CFrame.Angles(0, math.pi, 0) * CFrame.Angles(math.rad(-50), 0, 0), c, Enum.Material.Neon)
+		fix.Name = "Refletor"
+		local s = Instance.new("SpotLight")
+		s.Face = Enum.NormalId.Front
+		s.Angle = 50
+		s.Range = 45
+		s.Brightness = 4
+		s.Color = c
+		s.Parent = fix
+		table.insert(list, fix)
+	end
+	return list
+end
+
+-- palco reaproveitado pela praça e pelas casas de show. top = CFrame no centro do piso do palco, olhando para a plateia (+Z)
+local function stage(parent, venue, top, w, d, color)
+	local f = folder("Palco", parent)
+	local floor = part(f, Vector3.new(w, 3, d), top * CFrame.new(0, -1.5, 0), Color3.fromRGB(29, 26, 24))
+	floor.Name = "Piso"
+	part(f, Vector3.new(w + 0.4, 0.4, 0.5), top * CFrame.new(0, 0.1, d / 2), color, Enum.Material.Neon)
+	part(f, Vector3.new(12, 2, 8), top * CFrame.new(0, 1, -d / 2 + 4.5), Color3.fromRGB(43, 43, 47)) -- tablado da bateria
+	part(f, Vector3.new(w, 1, 1), top * CFrame.new(0, 16, -d / 2 + 2), Color3.fromRGB(58, 58, 64), Enum.Material.Metal)
+	part(f, Vector3.new(1, 16, 1), top * CFrame.new(-w / 2 + 0.5, 8, -d / 2 + 2), Color3.fromRGB(58, 58, 64), Enum.Material.Metal)
+	part(f, Vector3.new(1, 16, 1), top * CFrame.new(w / 2 - 0.5, 8, -d / 2 + 2), Color3.fromRGB(58, 58, 64), Enum.Material.Metal)
+	local screen = Props.sign(f, venue.name, Vector3.new(w * 0.6, 8, 0.5), top * CFrame.new(0, 10, -d / 2 + 0.5) * CFrame.Angles(0, math.pi, 0), color, C.ink)
+	screen.Name = "Telao"
+	local lights = folder("Luzes", f)
+	spotlights(lights, top * CFrame.new(0, 15, -d / 2 + 3), { color, Color3.fromRGB(79, 216, 255), Color3.fromRGB(255, 210, 63) }, 4, w - 8)
+	Props.amp(f, top * CFrame.new(-9, 0, -d / 2 + 3), 1.2)
+	Props.amp(f, top * CFrame.new(9, 0, -d / 2 + 3), 1.2)
+	-- posições de cada papel (CFrame do HumanoidRootPart, olhando para a plateia)
+	local face = CFrame.Angles(0, math.pi, 0) -- personagem olhando para a plateia (+Z)
+	local spots = {
+		guitar = top * CFrame.new(-8, 3, 1) * face,
+		bass = top * CFrame.new(8, 3, 1) * face,
+		drums = top * CFrame.new(0, 5, -d / 2 + 3.5) * face,
+		vocal = top * CFrame.new(0, 3, d / 2 - 3) * face,
+		gtr2 = top * CFrame.new(-w / 2 + 5, 3, 0) * face,
+	}
+	return f, spots, floor
+end
+
+local function crowd(parent, center, w, d, n)
+	local f = folder("Plateia", parent)
+	for _ = 1, n do
+		local pos = center * CFrame.new(rnd:NextNumber(-w / 2, w / 2), 0, rnd:NextNumber(-d / 2, d / 2))
+		Props.npc(f, pos * CFrame.Angles(0, math.rad(180 + rnd:NextNumber(-25, 25)), 0), rnd)
+	end
+	return f
+end
+
+local function promptOn(p, action, object)
+	local pr = Instance.new("ProximityPrompt")
+	pr.ActionText = action
+	pr.ObjectText = object
+	pr.HoldDuration = 0
+	pr.MaxActivationDistance = 12
+	pr.RequiresLineOfSight = false
+	pr.Parent = p
+	return pr
+end
+
+local function buildPlaza(parent, id, v, cx, cz)
+	local f = folder(id, parent)
+	part(f, Vector3.new(B - ROAD, 0.2, B - ROAD), CFrame.new(cx, CURB + 0.1, cz), Color3.fromRGB(156, 148, 134), Enum.Material.Pavement)
+	local top = CFrame.new(cx, CURB + 3, cz - 30) -- eixo local +Z aponta para a plateia
+	local _, spots, floor = stage(f, v, top, 44, 20, v.color)
+	-- fonte e árvores
+	part(f, Vector3.new(2, 14, 14), CFrame.new(cx, CURB + 1, cz + 32) * CFrame.Angles(0, 0, math.rad(90)), Color3.fromRGB(154, 145, 132), nil, Enum.PartType.Cylinder)
+	part(f, Vector3.new(0.3, 12, 12), CFrame.new(cx, CURB + 2.05, cz + 32) * CFrame.Angles(0, 0, math.rad(90)), Color3.fromRGB(79, 163, 199), Enum.Material.Glass, Enum.PartType.Cylinder)
+	for _, p in ipairs({ { -46, -46 }, { 46, -46 }, { -46, 40 }, { 46, 40 } }) do
+		Props.tree(f, Vector3.new(cx + p[1], CURB, cz + p[2]), 1.2, rnd)
+	end
+	local case = part(f, Vector3.new(3, 1, 1.6), CFrame.new(cx + 8, CURB + 0.5, cz - 16), Color3.fromRGB(21, 18, 15))
+	case.Name = "Estojo"
+	local pr = promptOn(case, "Tocar na rua", v.name)
+	local cr = crowd(f, CFrame.new(cx, CURB, cz + 4), 34, 16, v.crowd)
+	return {
+		id = id,
+		folder = f,
+		spots = spots,
+		stagePart = floor,
+		prompt = pr,
+		crowd = cr,
+		camera = CFrame.lookAt(Vector3.new(cx, 16, cz + 24), Vector3.new(cx, CURB + 7, cz - 30)),
+		exit = Vector3.new(cx + 12, CURB + 3, cz - 6),
+	}
+end
+
+local function buildHall(parent, id, v, cx, cz)
+	local f = folder(id, parent)
+	local W, D, H = 84, 92, 26
+	local front, back = cz + 42, cz - 50
+	local zc = (front + back) / 2
+	local wall = WALLS[(#id % #WALLS) + 1]
+	part(f, Vector3.new(W, 0.4, D), CFrame.new(cx, CURB + 0.2, zc), Color3.fromRGB(92, 62, 40), Enum.Material.WoodPlanks)
+	part(f, Vector3.new(W, H, 2), CFrame.new(cx, CURB + H / 2, back), wall, Enum.Material.Brick)
+	part(f, Vector3.new(2, H, D), CFrame.new(cx - W / 2, CURB + H / 2, zc), wall, Enum.Material.Brick)
+	part(f, Vector3.new(2, H, D), CFrame.new(cx + W / 2, CURB + H / 2, zc), wall, Enum.Material.Brick)
+	local seg = (W - 14) / 2
+	part(f, Vector3.new(seg, H, 2), CFrame.new(cx - 7 - seg / 2, CURB + H / 2, front), wall, Enum.Material.Brick)
+	part(f, Vector3.new(seg, H, 2), CFrame.new(cx + 7 + seg / 2, CURB + H / 2, front), wall, Enum.Material.Brick)
+	part(f, Vector3.new(14, H - 14, 2), CFrame.new(cx, CURB + 14 + (H - 14) / 2, front), wall, Enum.Material.Brick)
+	part(f, Vector3.new(W + 2, 2, D + 2), CFrame.new(cx, CURB + H + 1, zc), Color3.fromRGB(60, 55, 52))
+	Props.sign(f, v.name, Vector3.new(44, 6, 1), CFrame.new(cx, CURB + H - 5, front + 1.6) * CFrame.Angles(0, math.pi, 0), v.color, C.ink)
+	part(f, Vector3.new(18, 0.6, 4), CFrame.new(cx, CURB + 15, front + 3), v.color) -- marquise
+	-- luz interna
+	for _, x in ipairs({ -24, 0, 24 }) do
+		local lamp = part(f, Vector3.new(3, 0.5, 3), CFrame.new(cx + x, CURB + H - 0.5, zc + 10), C.warm, Enum.Material.Neon)
+		local l = Instance.new("PointLight")
+		l.Range = 40
+		l.Brightness = 1
+		l.Color = C.warm
+		l.Parent = lamp
+	end
+	local top = CFrame.new(cx, CURB + 3.4, back + 10)
+	local _, spots, floor = stage(f, v, top, 60, 18, v.color)
+	-- balcão para marcar show (fala com o dono)
+	local counter = part(f, Vector3.new(4, 4, 16), CFrame.new(cx + 34, CURB + 2, front - 14), Color3.fromRGB(70, 45, 25), Enum.Material.Wood)
+	counter.Name = "Balcao"
+	local pr = promptOn(counter, "Marcar show", v.name)
+	local cr = crowd(f, CFrame.new(cx - 4, CURB + 0.4, back + 40), 50, 34, v.crowd)
+	return {
+		id = id,
+		folder = f,
+		spots = spots,
+		stagePart = floor,
+		prompt = pr,
+		crowd = cr,
+		camera = CFrame.lookAt(Vector3.new(cx, 14, front - 26), Vector3.new(cx, CURB + 8, back + 10)),
+		exit = Vector3.new(cx, CURB + 3, front + 8),
+	}
+end
+
+local function buildHome(parent, cx, cz)
+	local f = folder("Casa", parent)
+	local fz = cz + 30
+	part(f, Vector3.new(40, 20, 28), CFrame.new(cx, CURB + 10, fz - 14), Color3.fromRGB(224, 207, 168))
+	wedge(f, Vector3.new(42, 10, 15), CFrame.new(cx, CURB + 25, fz - 7.5) * CFrame.Angles(0, math.pi, 0), Color3.fromRGB(138, 58, 42))
+	wedge(f, Vector3.new(42, 10, 15), CFrame.new(cx, CURB + 25, fz - 22.5), Color3.fromRGB(138, 58, 42))
+	part(f, Vector3.new(5, 9, 0.6), CFrame.new(cx, CURB + 4.5, fz + 0.1), Color3.fromRGB(90, 58, 34))
+	part(f, Vector3.new(6, 4, 0.6), CFrame.new(cx - 12, CURB + 11, fz + 0.1), C.warm, Enum.Material.Neon)
+	part(f, Vector3.new(6, 4, 0.6), CFrame.new(cx + 12, CURB + 11, fz + 0.1), C.warm, Enum.Material.Neon)
+	Props.sign(f, "CASA", Vector3.new(12, 3, 0.5), CFrame.new(cx, CURB + 17, fz + 0.4) * CFrame.Angles(0, math.pi, 0), Color3.fromRGB(255, 210, 63), C.ink)
+	local spawn = Instance.new("SpawnLocation")
+	spawn.Anchored = true
+	spawn.Size = Vector3.new(10, 1, 10)
+	spawn.CFrame = CFrame.new(cx, CURB + 0.5, fz + 14)
+	spawn.Color = Color3.fromRGB(255, 59, 47)
+	spawn.Material = Enum.Material.SmoothPlastic
+	spawn.Neutral = true
+	spawn.Duration = 0
+	spawn.Parent = f
+	local d = spawn:FindFirstChildOfClass("Decal")
+	if d then
+		d:Destroy()
+	end
+	City.spawn = spawn
+	Props.tree(f, Vector3.new(cx - 30, CURB, fz + 8), 1, rnd)
+	Props.tree(f, Vector3.new(cx + 30, CURB, fz + 8), 1, rnd)
+end
+
+function City.build()
+	setupLighting()
+	local root = folder("City", workspace)
+	local blocks = folder("Quarteiroes", root)
+	local vf = folder("Venues", root)
+	roads(folder("Ruas", root))
+	local byBlock = {}
+	for id, v in pairs(Config.Venues) do
+		byBlock[v.block[1] .. "," .. v.block[2]] = id
+	end
+	for i = -2, 2 do
+		for j = -2, 2 do
+			local cx, cz = i * B, j * B
+			part(blocks, Vector3.new(B - ROAD, 1.2, B - ROAD), CFrame.new(cx, 0, cz), C.sidewalk, Enum.Material.Concrete)
+			local vid = byBlock[i .. "," .. j]
+			if vid then
+				local v = Config.Venues[vid]
+				local info = v.kind == "plaza" and buildPlaza(vf, vid, v, cx, cz) or buildHall(vf, vid, v, cx, cz)
+				City.venues[vid] = info
+			elseif i == Config.HOME_BLOCK[1] and j == Config.HOME_BLOCK[2] then
+				buildHome(blocks, cx, cz)
+			else
+				genericBlock(blocks, cx, cz)
+			end
+		end
+	end
+	-- morros no horizonte
+	for k = 1, 16 do
+		local a = k / 16 * math.pi * 2
+		local h = rnd:NextNumber(80, 160)
+		wedge(root, Vector3.new(200, h, 120), CFrame.new(math.cos(a) * 900, h / 2 - 2, math.sin(a) * 900) * CFrame.Angles(0, -a + math.pi / 2, 0), Color3.fromRGB(95, 90, 74))
+	end
+	return City
+end
+
+return City
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="RBX00000007"><Properties><string name="Name">Gigs</string><ProtectedString name="Source"><![CDATA[-- Shows: marcar no local, levar a banda (ou só você) ao palco, sincronizar a música,
+-- validar os acertos enviados pelos clientes e pagar cachê, fãs e reputação.
+local Players = game:GetService("Players")
+local HttpService = game:GetService("HttpService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Config = require(ReplicatedStorage.Shared.Config)
+local Chart = require(ReplicatedStorage.Shared.Chart)
+local Rules = require(ReplicatedStorage.Shared.Rules)
+local Remotes = require(script.Parent.Remotes)
+local PlayerData = require(script.Parent.PlayerData)
+local Bands = require(script.Parent.Bands)
+local Props = require(script.Parent.Props)
+local Mon = require(script.Parent.Monetization)
+
+local Gigs = { sessions = {}, byPlayer = {}, byVenue = {} }
+local City
+local COUNTDOWN = 4
+local GRACE = 1.0 -- segundos de tolerância antes de o servidor contar uma nota como erro
+
+local function notify(p, msg)
+	Remotes.Notify:FireClient(p, msg)
+end
+local function now()
+	return workspace:GetServerTimeNow()
+end
+local function roleIndex(id)
+	for i, r in ipairs(Config.Roles) do
+		if r.id == id then
+			return i
+		end
+	end
+	return 1
+end
+
+function Gigs.busy(p)
+	return Gigs.byPlayer[p] ~= nil
+end
+
+-- quem pode marcar e o que falta
+local function bookingCheck(p, venueId)
+	if Gigs.byPlayer[p] then
+		return false, "Você já está em um show."
+	end
+	local b = Bands.get(p)
+	if b and b.leader ~= p then
+		return false, "Só o líder da banda (" .. b.leader.DisplayName .. ") marca shows."
+	end
+	local prof = PlayerData.get(p)
+	if not prof then
+		return false, "Carregando seu perfil..."
+	end
+	if Gigs.byVenue[venueId] then
+		return false, "O palco está ocupado por outra banda. Espere o show acabar!"
+	end
+	return Rules.canBook(venueId, prof, os.time())
+end
+
+function Gigs.open(p, venueId)
+	local v = Config.Venues[venueId]
+	local prof = PlayerData.get(p)
+	if not v or not prof then
+		return
+	end
+	local ok, why = bookingCheck(p, venueId)
+	local songs = {}
+	for _, s in ipairs(Config.Songs) do
+		table.insert(songs, { id = s.id, name = s.name, d = s.d, fans = s.fans, unlocked = Rules.songUnlocked(s, prof.fans) })
+	end
+	Remotes.OpenVenue:FireClient(p, {
+		venueId = venueId,
+		name = v.name,
+		ok = ok,
+		why = why,
+		songs = songs,
+		members = #Bands.members(p),
+		bandName = Bands.name(p),
+		pay = v.pay,
+		reqFans = v.fans,
+		reqRep = v.rep,
+	})
+end
+
+local function setOnStage(p, role, spot, s)
+	local char = p.Character
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	if not hrp then
+		return false
+	end
+	hrp.Anchored = true
+	char:PivotTo(spot)
+	char:SetAttribute("StageRole", role)
+	char:SetAttribute("GigStart", s.start)
+	char:SetAttribute("GigBpm", s.song.bpm)
+	local venue = City.venues[s.venue]
+	if role == "guitar" or role == "gtr2" or role == "bass" then
+		if role == "guitar" and char:FindFirstChild("Instrumento") then
+			Props.setMode(char, "play")
+		else
+			local color = role == "bass" and Color3.fromRGB(45, 108, 223) or role == "gtr2" and Color3.fromRGB(47, 168, 79) or Color3.fromRGB(216, 38, 28)
+			Props.attach(char, Props.guitar(color, role == "bass"), "play")
+		end
+	elseif role == "drums" then
+		local kit = Props.drums(venue.folder, spot * CFrame.new(0, -3, -2.2) * CFrame.Angles(0, math.pi, 0))
+		table.insert(s.props, kit)
+	elseif role == "vocal" then
+		local mic = Props.mic(venue.folder, spot * CFrame.new(0, -3, -2) * CFrame.Angles(0, math.pi, 0))
+		table.insert(s.props, mic)
+	end
+	return true
+end
+
+local function leaveStage(p, s, i)
+	local char = p.Character
+	if not char then
+		return
+	end
+	char:SetAttribute("StageRole", nil)
+	char:SetAttribute("GigStart", nil)
+	char:SetAttribute("GigBpm", nil)
+	local hrp = char:FindFirstChild("HumanoidRootPart")
+	local venue = City.venues[s.venue]
+	if hrp then
+		char:PivotTo(CFrame.new(venue.exit + Vector3.new((i or 0) * 3, 0, 0)))
+		hrp.Anchored = false
+	end
+	-- devolve a guitarra para as costas; instrumentos emprestados do palco somem
+	local inst = char:FindFirstChild("Instrumento")
+	if inst then
+		if inst:GetAttribute("Own") then
+			Props.setMode(char, "back")
+		else
+			inst:Destroy()
+			Gigs.giveGuitar(char)
+		end
+	end
+end
+
+function Gigs.giveGuitar(char)
+	local g = Props.attach(char, Props.guitar(Color3.fromRGB(216, 38, 28), false), "back")
+	if g then
+		g:SetAttribute("Own", true)
+	end
+end
+
+local function stageFx(s, leader)
+	local venue = City.venues[s.venue]
+	local lights = venue.folder:FindFirstChild("Palco") and venue.folder.Palco:FindFirstChild("Luzes")
+	s.restoreLights = {}
+	if Mon.has(leader, "VIP") and lights then
+		for _, l in ipairs(lights:GetChildren()) do
+			table.insert(s.restoreLights, { l, l.Color })
+			l.Color = Color3.fromRGB(255, 196, 60)
+			local sl = l:FindFirstChildOfClass("SpotLight")
+			if sl then
+				table.insert(s.restoreLights, { sl, sl.Color })
+				sl.Color = l.Color
+			end
+		end
+		for _, x in ipairs({ -1, 1 }) do
+			local sp = venue.stagePart
+			local base = Props.part(venue.folder, Vector3.new(1.5, 1, 1.5), sp.CFrame * CFrame.new(x * (sp.Size.X / 2 - 2), 2, sp.Size.Z / 2 - 1.5), Color3.fromRGB(21, 18, 15))
+			local fire = Instance.new("Fire")
+			fire.Size = 8
+			fire.Heat = 18
+			fire.Parent = base
+			table.insert(s.props, base)
+		end
+	end
+	local prof = PlayerData.get(leader)
+	if prof and (prof.confetti or 0) > 0 then
+		prof.confetti = prof.confetti - 1
+		local e = Props.part(venue.folder, Vector3.new(30, 1, 6), venue.spots.vocal * CFrame.new(0, 14, 0), Color3.new(1, 1, 1))
+		e.Transparency = 1
+		e.CanCollide = false
+		local pe = Instance.new("ParticleEmitter")
+		pe.Rate = 60
+		pe.Lifetime = NumberRange.new(3, 5)
+		pe.Speed = NumberRange.new(2, 6)
+		pe.SpreadAngle = Vector2.new(60, 60)
+		pe.Acceleration = Vector3.new(0, -6, 0)
+		pe.Size = NumberSequence.new(0.3)
+		pe.Color = ColorSequence.new(Color3.fromRGB(255, 210, 63), Color3.fromRGB(255, 43, 214))
+		pe.Parent = e
+		table.insert(s.props, e)
+	end
+end
+
+function Gigs.start(p, venueId, songId)
+	if type(venueId) ~= "string" or type(songId) ~= "string" or not Config.Venues[venueId] then
+		return
+	end
+	local ok, why = bookingCheck(p, venueId)
+	if not ok then
+		return notify(p, why)
+	end
+	local prof = PlayerData.get(p)
+	local song = Rules.song(songId)
+	if not song or not Rules.songUnlocked(song, prof.fans) then
+		return notify(p, "Essa música ainda está bloqueada.")
+	end
+	local venue = City.venues[venueId]
+	local s = { id = HttpService:GenerateGUID(false), venue = venueId, song = song, start = now() + COUNTDOWN, leader = p, parts = {}, props = {}, done = false }
+	for _, m in ipairs(Bands.members(p)) do
+		local mp = PlayerData.get(m.player)
+		if mp and not Gigs.byPlayer[m.player] and m.player.Character then
+			local ri = roleIndex(m.role)
+			local pt = { player = m.player, role = m.role, roleIndex = ri, diff = mp.diff, chart = Chart.generate(song, mp.diff, ri), hits = {}, od = {}, quit = false }
+			if setOnStage(m.player, m.role, venue.spots[m.role], s) then
+				table.insert(s.parts, pt)
+				Gigs.byPlayer[m.player] = s
+			end
+		end
+	end
+	if #s.parts == 0 then
+		return notify(p, "Não foi possível subir ao palco agora.")
+	end
+	s.isBand = #s.parts > 1
+	Gigs.sessions[s.id] = s
+	Gigs.byVenue[venueId] = s
+	stageFx(s, p)
+	-- música para quem está assistindo de fora (os músicos ouvem uma cópia local sincronizada)
+	if song.soundId ~= "" then
+		local snd = Instance.new("Sound")
+		snd.Name = "MusicaDoShow"
+		snd.SoundId = song.soundId
+		snd.Volume = 0.7
+		snd.RollOffMaxDistance = 220
+		snd.Parent = venue.stagePart
+		table.insert(s.props, snd)
+		task.delay(COUNTDOWN, function()
+			if not s.done then
+				snd:Play()
+			end
+		end)
+	end
+	local roster = {}
+	for _, pt in ipairs(s.parts) do
+		table.insert(roster, { userId = pt.player.UserId, name = pt.player.DisplayName, role = pt.role })
+	end
+	for _, pt in ipairs(s.parts) do
+		Remotes.GigStart:FireClient(pt.player, {
+			sid = s.id,
+			venueId = venueId,
+			venueName = Config.Venues[venueId].name,
+			songId = song.id,
+			start = s.start,
+			roleIndex = pt.roleIndex,
+			diff = pt.diff,
+			camera = venue.camera,
+			bandName = Bands.name(p),
+			roster = roster,
+		})
+	end
+end
+
+local function partOf(s, p)
+	for _, pt in ipairs(s.parts) do
+		if pt.player == p then
+			return pt
+		end
+	end
+	return nil
+end
+
+local function onHits(p, sid, hits, od)
+	local s = Gigs.byPlayer[p]
+	if not s or s.id ~= sid or s.done or type(hits) ~= "table" or type(od) ~= "table" then
+		return
+	end
+	local pt = partOf(s, p)
+	if not pt or pt.quit then
+		return
+	end
+	local t = now() - s.start
+	local n = 0
+	for _, idx in ipairs(hits) do
+		n = n + 1
+		if n > 64 then
+			break
+		end
+		if type(idx) == "number" and Chart.validHit(pt.chart, idx, t, pt.hits) then
+			pt.hits[idx] = true
+		end
+	end
+	for i, x in ipairs(od) do
+		if i > 4 then
+			break
+		end
+		local last = pt.od[#pt.od]
+		if type(x) == "number" and x >= 0 and x <= t + 0.5 and (not last or x > last) then
+			table.insert(pt.od, x)
+		end
+	end
+end
+
+local function finish(s, bandFailed)
+	if s.done then
+		return
+	end
+	s.done = true
+	local song, venueId = s.song, s.venue
+	local inputs, active = {}, {}
+	for _, pt in ipairs(s.parts) do
+		if not pt.quit and pt.player.Parent then
+			local st = Chart.simulate(pt.chart, pt.hits, pt.od, 1e9)
+			pt.final = st
+			local prof = PlayerData.get(pt.player)
+			if prof then
+				table.insert(inputs, { acc = st.accuracy, hits = st.hits, stars = Chart.stars(st.accuracy), failed = false, diff = pt.diff, profile = prof })
+				table.insert(active, pt)
+			end
+		end
+	end
+	local rw = Rules.reward(venueId, song, inputs, bandFailed, os.time())
+	local leaderProf = PlayerData.get(s.leader)
+	if leaderProf and venueId ~= "praca" then
+		leaderProf.cool[venueId] = os.time()
+	end
+	for i, pt in ipairs(active) do
+		local prof, stars = inputs[i].profile, bandFailed and 0 or inputs[i].stars
+		Rules.apply(prof, venueId, rw[i], stars, bandFailed, s.isBand, os.time())
+		local done = Rules.checkMissions(prof)
+		local names = {}
+		for _, m in ipairs(done) do
+			table.insert(names, m.name)
+		end
+		Remotes.GigEnd:FireClient(pt.player, {
+			sid = s.id,
+			failed = bandFailed,
+			stars = stars,
+			score = pt.final.score,
+			hits = pt.final.hits,
+			total = pt.chart.total,
+			maxCombo = pt.final.maxCombo,
+			songName = song.name,
+			venueName = Config.Venues[venueId].name,
+			lines = rw[i].lines,
+			missions = names,
+		})
+		PlayerData.sync(pt.player)
+	end
+	task.delay(bandFailed and 2.5 or 1.5, function()
+		for i, pt in ipairs(s.parts) do
+			if Gigs.byPlayer[pt.player] == s then
+				Gigs.byPlayer[pt.player] = nil
+			end
+			if pt.player.Parent and not pt.quit then
+				leaveStage(pt.player, s, i)
+			end
+		end
+		for _, pr in ipairs(s.props) do
+			pr:Destroy()
+		end
+		for _, r in ipairs(s.restoreLights or {}) do
+			r[1].Color = r[2]
+		end
+		Gigs.sessions[s.id] = nil
+		if Gigs.byVenue[venueId] == s then
+			Gigs.byVenue[venueId] = nil
+		end
+		Remotes.GigState:FireAllClients({ venueId = venueId, ended = true })
+	end)
+end
+
+local function quit(p)
+	local s = Gigs.byPlayer[p]
+	if not s then
+		return
+	end
+	local pt = partOf(s, p)
+	if pt and not pt.quit then
+		pt.quit = true
+		Gigs.byPlayer[p] = nil
+		if p.Parent then
+			leaveStage(p, s, 0)
+			Remotes.GigEnd:FireClient(p, { sid = s.id, quit = true, songName = s.song.name, venueName = Config.Venues[s.venue].name, lines = {}, missions = {} })
+		end
+	end
+end
+
+local function tick()
+	for _, s in pairs(Gigs.sessions) do
+		if not s.done then
+			local t = now() - s.start
+			local sum, n, endT = 0, 0, 0
+			local board = {}
+			for _, pt in ipairs(s.parts) do
+				if pt.chart.endT > endT then
+					endT = pt.chart.endT
+				end
+				if not pt.quit and pt.player.Parent then
+					local st = Chart.simulate(pt.chart, pt.hits, pt.od, t - GRACE)
+					sum = sum + st.meter
+					n = n + 1
+					table.insert(board, { name = pt.player.DisplayName, role = pt.role, score = st.score, combo = st.combo, meter = st.meter })
+				end
+			end
+			local hype = n > 0 and sum / n or 0
+			Remotes.GigState:FireAllClients({ venueId = s.venue, sid = s.id, hype = hype, start = s.start, bpm = s.song.bpm, board = board })
+			if n == 0 then
+				finish(s, false)
+			elseif hype <= 0 and t > 0 then
+				finish(s, true)
+			elseif t >= endT + GRACE + 0.5 then
+				finish(s, false)
+			end
+		end
+	end
+end
+
+function Gigs.init(city)
+	City = city
+	Bands.busy = Gigs.busy
+	for id, info in pairs(City.venues) do
+		info.prompt.Triggered:Connect(function(p)
+			Gigs.open(p, id)
+		end)
+	end
+	Remotes.RequestGig.OnServerEvent:Connect(Gigs.start)
+	Remotes.GigHits.OnServerEvent:Connect(onHits)
+	Remotes.GigQuit.OnServerEvent:Connect(quit)
+	Remotes.SetDifficulty.OnServerEvent:Connect(function(p, d)
+		local prof = PlayerData.get(p)
+		if prof and type(d) == "number" and Config.Difficulties[d] and not Gigs.byPlayer[p] then
+			prof.diff = math.floor(d)
+			PlayerData.sync(p)
+		end
+	end)
+	Players.PlayerRemoving:Connect(quit)
+	task.spawn(function()
+		while true do
+			task.wait(0.5)
+			tick()
+		end
+	end)
+end
+
+return Gigs
+]]></ProtectedString></Properties></Item>
+<Item class="Script" referent="RBX00000008"><Properties><string name="Name">Main</string><ProtectedString name="Source"><![CDATA[-- Ponto de entrada do servidor: constrói a cidade e liga todos os sistemas.
+local Players = game:GetService("Players")
+local TeleportService = game:GetService("TeleportService")
+
+local Remotes = require(script.Parent.Remotes)
+local City = require(script.Parent.City)
+local PlayerData = require(script.Parent.PlayerData)
+local Bands = require(script.Parent.Bands)
+local Gigs = require(script.Parent.Gigs)
+local Mon = require(script.Parent.Monetization)
+
+local function notify(p, msg)
+	Remotes.Notify:FireClient(p, msg)
+end
+
+-- servidor reservado (criado pelo botão "Jogar sozinho") = modo solo
+local isReserved = game.PrivateServerId ~= "" and game.PrivateServerOwnerId == 0
+workspace:SetAttribute("Solo", isReserved)
+
+City.build()
+PlayerData.init()
+Bands.init()
+Mon.init(PlayerData, notify)
+Gigs.init(City)
+
+local function onCharacter(p, char)
+	char:WaitForChild("HumanoidRootPart", 10)
+	local torso = char:WaitForChild("UpperTorso", 5) or char:FindFirstChild("Torso")
+	if torso then
+		Gigs.giveGuitar(char)
+	end
+	char:WaitForChild("Head", 5)
+	Bands.tag(p)
+end
+
+local function onPlayer(p)
+	p.CharacterAdded:Connect(function(char)
+		onCharacter(p, char)
+	end)
+	if p.Character then
+		task.spawn(onCharacter, p, p.Character)
+	end
+end
+Players.PlayerAdded:Connect(onPlayer)
+for _, p in ipairs(Players:GetPlayers()) do
+	onPlayer(p)
+	-- quem entrou antes de a cidade existir nasce de novo no ponto da casa
+	if p.Character then
+		p:LoadCharacter()
+	end
+end
+
+-- "Jogar sozinho": leva o jogador para um servidor privado só dele; "public" volta ao servidor aberto
+Remotes.PlaySolo.OnServerEvent:Connect(function(p, mode)
+	if Gigs.busy(p) then
+		return notify(p, "Termine o show primeiro.")
+	end
+	PlayerData.save(p)
+	local ok, err = pcall(function()
+		local opts = Instance.new("TeleportOptions")
+		if mode ~= "public" then
+			opts.ShouldReserveServer = true
+		end
+		TeleportService:TeleportAsync(game.PlaceId, { p }, opts)
+	end)
+	if not ok then
+		warn("Teleporte falhou:", err)
+		notify(p, "O modo solo só funciona no jogo publicado (no Studio o teleporte não roda). Aqui você já pode jogar sozinho normalmente.")
+	end
+end)
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="RBX00000009"><Properties><string name="Name">Monetization</string><ProtectedString name="Source"><![CDATA[-- Monetização: passes (compra única) e produtos (consumíveis). Fica inativo enquanto os IDs forem 0.
+-- Tudo aqui é cosmético por decisão de design (veja docs/MONETIZACAO.md).
+local Players = game:GetService("Players")
+local MarketplaceService = game:GetService("MarketplaceService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Config = require(ReplicatedStorage.Shared.Config)
+
+local Mon = {}
+
+local function passKeyById(id)
+	for k, v in pairs(Config.Monetization.GamePasses) do
+		if v.id ~= 0 and v.id == id then
+			return k
+		end
+	end
+	return nil
+end
+
+local function checkPasses(p)
+	for k, v in pairs(Config.Monetization.GamePasses) do
+		if v.id ~= 0 then
+			local ok, owns = pcall(function()
+				return MarketplaceService:UserOwnsGamePassAsync(p.UserId, v.id)
+			end)
+			if ok and owns then
+				p:SetAttribute("Pass_" .. k, true)
+			end
+		end
+	end
+end
+
+function Mon.has(p, key)
+	return p:GetAttribute("Pass_" .. key) == true
+end
+
+function Mon.init(PlayerData, notify)
+	Players.PlayerAdded:Connect(checkPasses)
+	for _, p in ipairs(Players:GetPlayers()) do
+		task.spawn(checkPasses, p)
+	end
+	MarketplaceService.PromptGamePassPurchaseFinished:Connect(function(p, passId, bought)
+		local k = passKeyById(passId)
+		if bought and k then
+			p:SetAttribute("Pass_" .. k, true)
+			notify(p, "Obrigado! " .. Config.Monetization.GamePasses[k].name .. " ativado.")
+		end
+	end)
+	-- produtos consumíveis: entrega uma única vez por recibo, mesmo se o servidor cair no meio
+	MarketplaceService.ProcessReceipt = function(info)
+		local p = Players:GetPlayerByUserId(info.PlayerId)
+		local prof = p and PlayerData.get(p)
+		if not prof then
+			return Enum.ProductPurchaseDecision.NotProcessedYet
+		end
+		if prof.purchases[info.PurchaseId] then
+			return Enum.ProductPurchaseDecision.PurchaseGranted
+		end
+		local granted = false
+		for k, v in pairs(Config.Monetization.Products) do
+			if v.id ~= 0 and v.id == info.ProductId then
+				if k == "CONFETE" then
+					prof.confetti = (prof.confetti or 0) + 1
+				end
+				granted = true
+			end
+		end
+		if not granted then
+			return Enum.ProductPurchaseDecision.NotProcessedYet
+		end
+		prof.purchases[info.PurchaseId] = true
+		if PlayerData.canSave[p] and not PlayerData.save(p) then
+			-- não conseguiu salvar: desfaz e deixa o Roblox tentar de novo depois
+			prof.purchases[info.PurchaseId] = nil
+			prof.confetti = math.max(0, (prof.confetti or 1) - 1)
+			return Enum.ProductPurchaseDecision.NotProcessedYet
+		end
+		notify(p, "Compra recebida!")
+		PlayerData.sync(p)
+		return Enum.ProductPurchaseDecision.PurchaseGranted
+	end
+end
+
+return Mon
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="RBX0000000A"><Properties><string name="Name">PlayerData</string><ProtectedString name="Source"><![CDATA[-- Perfil de cada jogador: carrega/salva no DataStore, mostra no placar e envia para o cliente.
+local DataStoreService = game:GetService("DataStoreService")
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Rules = require(ReplicatedStorage.Shared.Rules)
+local Remotes = require(script.Parent.Remotes)
+
+local PlayerData = { profiles = {}, canSave = {} }
+local store = nil
+pcall(function()
+	store = DataStoreService:GetDataStore("RotB_Profiles_v1")
+end)
+
+local function key(p)
+	return "u_" .. p.UserId
+end
+
+function PlayerData.get(p)
+	return PlayerData.profiles[p]
+end
+
+local function stats(p, prof)
+	local ls = p:FindFirstChild("leaderstats")
+	if not ls then
+		ls = Instance.new("Folder")
+		ls.Name = "leaderstats"
+		local f = Instance.new("IntValue")
+		f.Name = "Fãs"
+		f.Parent = ls
+		local m = Instance.new("IntValue")
+		m.Name = "Dinheiro"
+		m.Parent = ls
+		ls.Parent = p
+	end
+	ls["Fãs"].Value = prof.fans
+	ls.Dinheiro.Value = prof.money
+end
+
+function PlayerData.sync(p)
+	local prof = PlayerData.profiles[p]
+	if not prof then
+		return
+	end
+	stats(p, prof)
+	Remotes.Data:FireClient(p, {
+		money = prof.money,
+		fans = prof.fans,
+		rep = prof.rep,
+		xp = prof.xp,
+		skill = Rules.skill(prof.xp),
+		diff = prof.diff,
+		best = prof.best,
+		missions = prof.missions,
+		objective = Rules.objective(prof),
+		canSave = PlayerData.canSave[p] == true,
+	})
+end
+
+local function load(p)
+	local ok, data = false, nil
+	if store then
+		for _ = 1, 3 do
+			ok, data = pcall(function()
+				return store:GetAsync(key(p))
+			end)
+			if ok then
+				break
+			end
+			task.wait(1)
+		end
+	end
+	if not p.Parent then
+		return
+	end
+	local prof = (ok and type(data) == "table") and Rules.migrate(data) or Rules.defaultProfile()
+	-- se a leitura falhou, não salvamos por cima do progresso antigo
+	PlayerData.canSave[p] = ok and store ~= nil
+	PlayerData.profiles[p] = prof
+	PlayerData.sync(p)
+	if not PlayerData.canSave[p] then
+		Remotes.Notify:FireClient(p, "Atenção: o progresso desta sessão não será salvo (salvamento indisponível).")
+	end
+end
+
+function PlayerData.save(p)
+	local prof = PlayerData.profiles[p]
+	if not prof or not PlayerData.canSave[p] or not store then
+		return false
+	end
+	local ok = pcall(function()
+		store:SetAsync(key(p), prof)
+	end)
+	return ok
+end
+
+function PlayerData.init()
+	Players.PlayerAdded:Connect(load)
+	for _, p in ipairs(Players:GetPlayers()) do
+		task.spawn(load, p)
+	end
+	Players.PlayerRemoving:Connect(function(p)
+		PlayerData.save(p)
+		PlayerData.profiles[p] = nil
+		PlayerData.canSave[p] = nil
+	end)
+	task.spawn(function()
+		while true do
+			task.wait(120)
+			for p in pairs(PlayerData.profiles) do
+				PlayerData.save(p)
+			end
+		end
+	end)
+	game:BindToClose(function()
+		local n = 0
+		for p in pairs(PlayerData.profiles) do
+			n = n + 1
+			task.spawn(function()
+				PlayerData.save(p)
+				n = n - 1
+			end)
+		end
+		local t = os.clock()
+		while n > 0 and os.clock() - t < 20 do
+			task.wait(0.2)
+		end
+	end)
+end
+
+return PlayerData
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="RBX0000000B"><Properties><string name="Name">Props</string><ProtectedString name="Source"><![CDATA[-- Modelos low poly montados com Parts: guitarras, bateria, microfone, figurantes, árvores e placas.
+local Props = {}
+
+local SMOOTH = Enum.SurfaceType.Smooth
+
+function Props.part(parent, size, cf, color, material, shape)
+	local p = Instance.new("Part")
+	p.Anchored = true
+	p.Size = size
+	p.CFrame = cf
+	p.Color = color
+	p.Material = material or Enum.Material.SmoothPlastic
+	p.TopSurface = SMOOTH
+	p.BottomSurface = SMOOTH
+	if shape then
+		p.Shape = shape
+	end
+	p.Parent = parent
+	return p
+end
+local part = Props.part
+
+function Props.wedge(parent, size, cf, color)
+	local w = Instance.new("WedgePart")
+	w.Anchored = true
+	w.Size = size
+	w.CFrame = cf
+	w.Color = color
+	w.Material = Enum.Material.SmoothPlastic
+	w.TopSurface = SMOOTH
+	w.BottomSurface = SMOOTH
+	w.Parent = parent
+	return w
+end
+
+-- placa com texto (a face "Front" da Part fica virada para onde o CFrame olha)
+function Props.sign(parent, text, size, cf, fg, bg)
+	local p = part(parent, size, cf, bg or Color3.fromRGB(21, 18, 15))
+	local g = Instance.new("SurfaceGui")
+	g.Face = Enum.NormalId.Front
+	g.SizingMode = Enum.SurfaceGuiSizingMode.PixelsPerStud
+	g.PixelsPerStud = 25
+	g.Parent = p
+	local t = Instance.new("TextLabel")
+	t.Size = UDim2.fromScale(1, 1)
+	t.BackgroundTransparency = 1
+	t.Font = Enum.Font.Bangers
+	t.TextScaled = true
+	t.TextColor3 = fg or Color3.fromRGB(255, 210, 63)
+	t.Text = text
+	t.Parent = g
+	return p
+end
+
+-- instrumento solto (para soldar no personagem): corpo + braço + mão
+function Props.guitar(color, isBass)
+	local m = Instance.new("Model")
+	m.Name = isBass and "Baixo" or "Guitarra"
+	local body = part(m, Vector3.new(1.7, 2.0, 0.35), CFrame.new(), color)
+	body.Name = "Body"
+	local neckLen = isBass and 3.8 or 3.0
+	local list = {
+		part(m, Vector3.new(1.25, 1.0, 0.35), CFrame.new(0, 1.25, 0), color),
+		part(m, Vector3.new(0.6, 0.9, 0.05), CFrame.new(0.25, -0.2, -0.2), Color3.fromRGB(21, 18, 15)),
+		part(m, Vector3.new(0.26, neckLen, 0.2), CFrame.new(0, 1.6 + neckLen / 2, 0), Color3.fromRGB(70, 45, 25)),
+		part(m, Vector3.new(0.5, 0.65, 0.22), CFrame.new(0, 1.9 + neckLen, 0), Color3.fromRGB(21, 18, 15)),
+	}
+	table.insert(list, body)
+	for _, p in ipairs(list) do
+		p.Anchored = false
+		p.CanCollide = false
+		p.CanQuery = false
+		p.CanTouch = false
+		p.Massless = true
+		if p ~= body then
+			local w = Instance.new("WeldConstraint")
+			w.Part0 = body
+			w.Part1 = p
+			w.Parent = p
+		end
+	end
+	m.PrimaryPart = body
+	return m
+end
+
+local BACK = CFrame.new(0, 0.1, 0.75) * CFrame.Angles(0, 0, math.rad(35))
+local PLAY = CFrame.new(0.35, -0.75, -0.85) * CFrame.Angles(0, 0, math.rad(62))
+
+-- pendura o instrumento no personagem ("back" nas costas, "play" tocando)
+function Props.attach(character, model, mode)
+	local torso = character:FindFirstChild("UpperTorso") or character:FindFirstChild("Torso")
+	if not torso then
+		model:Destroy()
+		return nil
+	end
+	local old = character:FindFirstChild("Instrumento")
+	if old then
+		old:Destroy()
+	end
+	model.Name = "Instrumento"
+	model:PivotTo(torso.CFrame * (mode == "play" and PLAY or BACK))
+	local w = Instance.new("Weld")
+	w.Name = "InstrumentWeld"
+	w.Part0 = torso
+	w.Part1 = model.PrimaryPart
+	w.C0 = mode == "play" and PLAY or BACK
+	w.Parent = model.PrimaryPart
+	model.Parent = character
+	return model
+end
+function Props.setMode(character, mode)
+	local m = character:FindFirstChild("Instrumento")
+	local w = m and m.PrimaryPart and m.PrimaryPart:FindFirstChild("InstrumentWeld")
+	if w then
+		w.C0 = mode == "play" and PLAY or BACK
+	end
+end
+
+-- bateria montada no chão, de frente para +Z
+function Props.drums(parent, cf)
+	local m = Instance.new("Model")
+	m.Name = "Bateria"
+	local red, skin, metal = Color3.fromRGB(200, 55, 30), Color3.fromRGB(232, 228, 220), Color3.fromRGB(217, 195, 106)
+	local kick = part(m, Vector3.new(1.8, 3.2, 3.2), cf * CFrame.new(0, 1.6, 1.4) * CFrame.Angles(0, math.rad(90), 0), red, nil, Enum.PartType.Cylinder)
+	kick.Name = "Bumbo"
+	part(m, Vector3.new(0.6, 1.6, 1.6), cf * CFrame.new(-1.3, 3.4, 1.6) * CFrame.Angles(0, 0, math.rad(90)), red, nil, Enum.PartType.Cylinder)
+	part(m, Vector3.new(0.6, 1.6, 1.6), cf * CFrame.new(1.3, 3.4, 1.6) * CFrame.Angles(0, 0, math.rad(90)), red, nil, Enum.PartType.Cylinder)
+	part(m, Vector3.new(0.5, 1.8, 1.8), cf * CFrame.new(-2.2, 2.6, 0.6) * CFrame.Angles(0, 0, math.rad(90)), skin, nil, Enum.PartType.Cylinder)
+	for _, x in ipairs({ -3, 3 }) do
+		part(m, Vector3.new(0.2, 4.6, 0.2), cf * CFrame.new(x, 2.3, 1.8), Color3.fromRGB(90, 90, 95))
+		part(m, Vector3.new(0.1, 2.6, 2.6), cf * CFrame.new(x, 4.6, 1.8) * CFrame.Angles(0, 0, math.rad(90)), metal, Enum.Material.Metal, Enum.PartType.Cylinder)
+	end
+	part(m, Vector3.new(1.6, 1.8, 1.6), cf * CFrame.new(0, 0.9, -1.2), Color3.fromRGB(21, 18, 15))
+	m.Parent = parent
+	return m
+end
+
+function Props.mic(parent, cf)
+	local m = Instance.new("Model")
+	m.Name = "Microfone"
+	local dark = Color3.fromRGB(43, 43, 47)
+	part(m, Vector3.new(0.3, 1.6, 1.6), cf * CFrame.new(0, 0.15, 0) * CFrame.Angles(0, 0, math.rad(90)), dark, nil, Enum.PartType.Cylinder)
+	part(m, Vector3.new(0.15, 4.8, 0.15), cf * CFrame.new(0, 2.5, 0), dark)
+	part(m, Vector3.new(0.5, 0.5, 0.5), cf * CFrame.new(0, 5, 0.1), Color3.fromRGB(150, 150, 150), Enum.Material.Metal, Enum.PartType.Ball)
+	m.Parent = parent
+	return m
+end
+
+function Props.amp(parent, cf, scale)
+	scale = scale or 1
+	local m = Instance.new("Model")
+	m.Name = "Amplificador"
+	part(m, Vector3.new(3.4, 3, 1.8) * scale, cf * CFrame.new(0, 1.5 * scale, 0), Color3.fromRGB(29, 26, 24))
+	part(m, Vector3.new(2.9, 2, 0.1) * scale, cf * CFrame.new(0, 1.4 * scale, 0.92 * scale), Color3.fromRGB(58, 50, 43), Enum.Material.Fabric)
+	part(m, Vector3.new(2.9, 0.3, 0.1) * scale, cf * CFrame.new(0, 2.7 * scale, 0.92 * scale), Color3.fromRGB(217, 195, 106))
+	m.Parent = parent
+	return m
+end
+
+-- figurante da plateia (peças ancoradas; o cliente anima localmente)
+local SKINS = { Color3.fromRGB(241, 201, 165), Color3.fromRGB(224, 172, 105), Color3.fromRGB(198, 134, 66), Color3.fromRGB(141, 85, 36), Color3.fromRGB(92, 58, 33) }
+local CLOTH = { Color3.fromRGB(200, 55, 30), Color3.fromRGB(21, 18, 15), Color3.fromRGB(45, 108, 223), Color3.fromRGB(47, 168, 79), Color3.fromRGB(232, 185, 35), Color3.fromRGB(244, 241, 234), Color3.fromRGB(122, 63, 208), Color3.fromRGB(255, 138, 31) }
+function Props.npc(parent, cf, rnd)
+	local m = Instance.new("Model")
+	m.Name = "Fa"
+	local skin = SKINS[rnd:NextInteger(1, #SKINS)]
+	local shirt = CLOTH[rnd:NextInteger(1, #CLOTH)]
+	local pants = Color3.fromRGB(42, 49, 64)
+	local torso = part(m, Vector3.new(2, 2, 1), cf * CFrame.new(0, 3, 0), shirt)
+	torso.Name = "Torso"
+	part(m, Vector3.new(0.9, 2, 1), cf * CFrame.new(-0.5, 1, 0), pants)
+	part(m, Vector3.new(0.9, 2, 1), cf * CFrame.new(0.5, 1, 0), pants)
+	local la = part(m, Vector3.new(0.7, 2, 0.8), cf * CFrame.new(-1.4, 3, 0), shirt)
+	la.Name = "ArmL"
+	local ra = part(m, Vector3.new(0.7, 2, 0.8), cf * CFrame.new(1.4, 3, 0), shirt)
+	ra.Name = "ArmR"
+	local head = part(m, Vector3.new(1.3, 1.3, 1.3), cf * CFrame.new(0, 4.75, 0) * CFrame.Angles(0, math.rad(45), 0), skin)
+	head.Name = "Head"
+	part(m, Vector3.new(1.4, 0.4, 1.4), cf * CFrame.new(0, 5.5, 0) * CFrame.Angles(0, math.rad(45), 0), CLOTH[rnd:NextInteger(1, #CLOTH)])
+	for _, p in ipairs(m:GetChildren()) do
+		p.CanCollide = false
+		p.CanQuery = false
+		p.CastShadow = false
+	end
+	m.PrimaryPart = torso
+	m.Parent = parent
+	return m
+end
+
+function Props.tree(parent, pos, s, rnd)
+	s = s or 1
+	part(parent, Vector3.new(1.4, 7, 1.4) * s, CFrame.new(pos + Vector3.new(0, 3.5 * s, 0)), Color3.fromRGB(90, 58, 34))
+	local g = Color3.fromRGB(60 + rnd:NextInteger(0, 30), 110 + rnd:NextInteger(0, 40), 50)
+	part(parent, Vector3.new(8, 7, 8) * s, CFrame.new(pos + Vector3.new(0, 10 * s, 0)) * CFrame.Angles(math.rad(25), math.rad(40), math.rad(20)), g)
+	part(parent, Vector3.new(6, 6, 6) * s, CFrame.new(pos + Vector3.new(0.5, 12.5 * s, 0.5)) * CFrame.Angles(math.rad(-20), math.rad(10), math.rad(35)), g:Lerp(Color3.new(1, 1, 0.6), 0.12))
+end
+
+return Props
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="RBX0000000C"><Properties><string name="Name">Remotes</string><ProtectedString name="Source"><![CDATA[-- Cria os canais de comunicação cliente <-> servidor em ReplicatedStorage.Remotes
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local NAMES = {
+	"Notify", -- servidor -> cliente: aviso na tela
+	"Data", -- servidor -> cliente: perfil do jogador
+	"BandUpdate", -- servidor -> cliente: banda atual
+	"BandInvite", -- servidor -> cliente: convite recebido
+	"BandAction", -- cliente -> servidor: criar/convidar/aceitar/sair/expulsar/trocar papel
+	"OpenVenue", -- servidor -> cliente: abrir menu do local
+	"RequestGig", -- cliente -> servidor: escolher música e começar
+	"GigStart", -- servidor -> cliente: começa o show
+	"GigHits", -- cliente -> servidor: acertos e Overdrive
+	"GigQuit", -- cliente -> servidor: abandonar
+	"GigState", -- servidor -> clientes: placar da banda e animação da plateia
+	"GigEnd", -- servidor -> cliente: resultado
+	"SetDifficulty", -- cliente -> servidor
+	"PlaySolo", -- cliente -> servidor: ir para um servidor privado só seu
+}
+
+local folder = Instance.new("Folder")
+folder.Name = "Remotes"
+local Remotes = {}
+for _, n in ipairs(NAMES) do
+	local e = Instance.new("RemoteEvent")
+	e.Name = n
+	e.Parent = folder
+	Remotes[n] = e
+end
+folder.Parent = ReplicatedStorage
+return Remotes
+]]></ProtectedString></Properties></Item>
+</Item>
+</Item>
+<Item class="StarterPlayer" referent="RBX00000019"><Properties><string name="Name">StarterPlayer</string></Properties><Item class="StarterPlayerScripts" referent="RBX00000018"><Properties><string name="Name">StarterPlayerScripts</string></Properties><Item class="Folder" referent="RBX00000014"><Properties><string name="Name">Client</string></Properties><Item class="ModuleScript" referent="RBX0000000E"><Properties><string name="Name">BandMenu</string><ProtectedString name="Source"><![CDATA[-- Menu da banda (opcional): criar, convidar, trocar de instrumento, expulsar, sair e responder convites.
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Config = require(ReplicatedStorage.Shared.Config)
+local Ui = require(script.Parent.Ui)
+
+local BandMenu = { band = nil }
+local Remotes, Hud
+local me = Players.LocalPlayer
+
+local function roleName(id)
+	for _, r in ipairs(Config.Roles) do
+		if r.id == id then
+			return r.name
+		end
+	end
+	return id
+end
+
+local function myRole(b)
+	for _, m in ipairs(b.members) do
+		if m.userId == me.UserId then
+			return m.role
+		end
+	end
+	return nil
+end
+
+local function act(action, arg)
+	Remotes.BandAction:FireServer(action, arg)
+end
+
+local openMain
+
+local function createDialog()
+	Ui.modal({
+		title = "Criar banda",
+		text = "Dê um nome para a sua banda. Depois é só convidar quem estiver no servidor.",
+		input = { placeholder = "Nome da banda", text = "" },
+		buttons = { { text = "Criar", cb = function(name)
+			act("create", name or "")
+		end } },
+	})
+end
+
+local function inviteDialog()
+	local buttons = {}
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p ~= me then
+			local inBand = false
+			for _, m in ipairs(BandMenu.band.members) do
+				if m.userId == p.UserId then
+					inBand = true
+				end
+			end
+			if not inBand then
+				table.insert(buttons, { text = p.DisplayName .. "  (@" .. p.Name .. ")", cb = function()
+					act("invite", p.UserId)
+				end })
+			end
+		end
+	end
+	local text = #buttons > 0 and "Escolha quem convidar:" or "Não há outros jogadores livres neste servidor agora."
+	Ui.modal({ title = "Convidar", text = text, buttons = buttons, close = "Voltar" })
+end
+
+local function roleDialog()
+	local b = BandMenu.band
+	local buttons = {}
+	local mine = myRole(b)
+	for _, r in ipairs(Config.Roles) do
+		local owner = nil
+		for _, m in ipairs(b.members) do
+			if m.role == r.id and m.userId ~= me.UserId then
+				owner = m.name
+			end
+		end
+		table.insert(buttons, {
+			text = (r.id == mine and "▶ " or "") .. r.name .. (owner and ("  — " .. owner) or ""),
+			disabled = owner ~= nil,
+			cb = function()
+				act("role", r.id)
+			end,
+		})
+	end
+	Ui.modal({ title = "Seu instrumento", text = "Cada instrumento tem notas diferentes na mesma música.", buttons = buttons, close = "Voltar" })
+end
+
+local function kickDialog()
+	local buttons = {}
+	for _, m in ipairs(BandMenu.band.members) do
+		if m.userId ~= me.UserId then
+			table.insert(buttons, { text = "Tirar " .. m.name .. " (" .. roleName(m.role) .. ")", hot = true, cb = function()
+				act("kick", m.userId)
+			end })
+		end
+	end
+	Ui.modal({ title = "Tirar da banda", text = "", buttons = buttons, close = "Voltar" })
+end
+
+openMain = function()
+	local b = BandMenu.band
+	if not b then
+		local solo = workspace:GetAttribute("Solo")
+		local text = "Você está tocando solo. Shows funcionam normalmente assim."
+		if not solo then
+			text = text .. "<br/>Quer tocar com amigos? Crie uma banda e convide jogadores deste servidor (até " .. Config.MAX_BAND .. " músicos). Banda é opcional."
+		end
+		Ui.modal({ title = "Banda", text = text, buttons = { { text = "Criar banda", cb = createDialog } } })
+		return
+	end
+	local leader = b.leader == me.UserId
+	local lines = {}
+	for _, m in ipairs(b.members) do
+		table.insert(lines, string.format("%s%s — %s", m.userId == b.leader and "👑 " or "", m.name, roleName(m.role)))
+	end
+	local buttons = { { text = "Trocar meu instrumento", cb = roleDialog } }
+	if leader then
+		if not workspace:GetAttribute("Solo") and #b.members < Config.MAX_BAND then
+			table.insert(buttons, { text = "Convidar jogador", cb = inviteDialog })
+		end
+		if #b.members > 1 then
+			table.insert(buttons, { text = "Tirar alguém da banda", cb = kickDialog })
+		end
+	end
+	table.insert(buttons, { text = "Sair da banda", hot = true, cb = function()
+		act("leave")
+	end })
+	local text = table.concat(lines, "<br/>")
+	if not leader then
+		text = text .. "<br/><i>Quem marca os shows é o líder.</i>"
+	end
+	Ui.modal({ title = b.name, text = text, buttons = buttons })
+end
+BandMenu.open = openMain
+
+function BandMenu.update(b)
+	BandMenu.band = b
+end
+
+function BandMenu.invite(inv)
+	Ui.modal({
+		title = "Convite!",
+		text = string.format("<b>%s</b> chamou você para tocar na banda <b>%s</b>.", inv.from, inv.bandName),
+		buttons = {
+			{ text = "Aceitar", cb = function()
+				act("accept")
+			end },
+			{ text = "Recusar", cb = function()
+				act("decline")
+			end },
+		},
+		close = "Depois",
+	})
+end
+
+function BandMenu.init(remotes, hud)
+	Remotes, Hud = remotes, hud
+end
+
+return BandMenu
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="RBX0000000F"><Properties><string name="Name">Hud</string><ProtectedString name="Source"><![CDATA[-- HUD da cidade: dinheiro, fãs, reputação, habilidade, objetivo, avisos e botões de menu.
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local MarketplaceService = game:GetService("MarketplaceService")
+local Players = game:GetService("Players")
+local Config = require(ReplicatedStorage.Shared.Config)
+local Ui = require(script.Parent.Ui)
+local new = Ui.new
+
+local Hud = { data = nil, onBand = nil }
+local Remotes
+local gui, chips, objective, toasts, buttons, soloBtn
+
+local function chip(name, color, order)
+	local f = new("Frame", { Size = UDim2.fromOffset(118, 34), BackgroundColor3 = Ui.C.bg, BackgroundTransparency = 0.1, LayoutOrder = order })
+	Ui.corner(f, 8)
+	Ui.stroke(f)
+	Ui.label(name, 11, { Size = UDim2.new(1, -10, 0, 12), Position = UDim2.fromOffset(8, 3), TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = Ui.C.mute, Font = Enum.Font.GothamBold, Parent = f })
+	local v = Ui.label("—", 17, { Name = "V", Size = UDim2.new(1, -10, 0, 18), Position = UDim2.fromOffset(8, 14), TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = color, Font = Enum.Font.GothamBlack, Parent = f })
+	f.Parent = chips
+	return v
+end
+
+local function fmt(n)
+	n = math.floor(n or 0)
+	local s = tostring(math.abs(n))
+	local out = s:reverse():gsub("(%d%d%d)", "%1."):reverse()
+	if out:sub(1, 1) == "." then
+		out = out:sub(2)
+	end
+	return (n < 0 and "-" or "") .. out
+end
+Hud.fmt = fmt
+
+function Hud.toast(msg)
+	local l = Ui.label(msg, 15, {
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 0.15,
+		BackgroundColor3 = Ui.C.dark,
+		TextColor3 = Ui.C.ink,
+		Font = Enum.Font.GothamBold,
+	})
+	Ui.corner(l, 8)
+	Ui.pad(l, 8)
+	Ui.stroke(l, Ui.C.yel, 1)
+	l.Parent = toasts
+	task.delay(4.5, function()
+		l:Destroy()
+	end)
+	local list = toasts:GetChildren()
+	local n = 0
+	for _, c in ipairs(list) do
+		if c:IsA("TextLabel") then
+			n = n + 1
+		end
+	end
+	if n > 4 then
+		for _, c in ipairs(list) do
+			if c:IsA("TextLabel") then
+				c:Destroy()
+				break
+			end
+		end
+	end
+end
+
+local V = {}
+function Hud.setData(d)
+	Hud.data = d
+	V.money.Text = "$" .. fmt(d.money)
+	V.fans.Text = fmt(d.fans)
+	V.rep.Text = tostring(math.floor(d.rep or 0))
+	V.skill.Text = "Nv " .. tostring(d.skill or 1)
+	objective.Text = "🎯 " .. (d.objective or "")
+end
+
+function Hud.setVisible(on)
+	if gui then
+		gui.Enabled = on
+	end
+end
+
+-- ===== janelas =====
+local function starsText(n)
+	return string.rep("★", n) .. string.rep("☆", 5 - n)
+end
+
+function Hud.venue(info)
+	local text
+	if info.ok then
+		text = string.format("Tocando como <b>%s</b> (%d músico%s). Cachê base: $%d.", info.bandName, info.members, info.members > 1 and "s" or "", info.pay or 0)
+	else
+		text = "<font color='#ff8a7a'>" .. (info.why or "Indisponível.") .. "</font>"
+	end
+	local buttons = {}
+	for _, s in ipairs(info.songs) do
+		local best = Hud.data and Hud.data.best and Hud.data.best[s.id]
+		local label
+		if s.unlocked then
+			label = string.format("%s   %s%s", s.name, string.rep("♪", s.d), best and ("   recorde " .. fmt(best)) or "")
+		else
+			label = string.format("🔒 %s   (precisa de %d fãs)", s.name, s.fans)
+		end
+		table.insert(buttons, {
+			text = label,
+			disabled = not (info.ok and s.unlocked),
+			cb = function()
+				Remotes.RequestGig:FireServer(info.venueId, s.id)
+			end,
+		})
+	end
+	Ui.modal({ title = info.name, text = text .. "<br/>Escolha a música:", buttons = buttons })
+end
+
+function Hud.results(r)
+	if r.quit then
+		Hud.toast("Você saiu do show. Sem cachê dessa vez.")
+		return
+	end
+	local lines = {}
+	if r.failed then
+		table.insert(lines, "<font color='#ff8a7a'><b>A plateia vaiou e o show acabou antes da hora.</b></font>")
+	else
+		table.insert(lines, "<font color='#ffd23f'><b>" .. starsText(r.stars or 1) .. "</b></font>")
+	end
+	table.insert(lines, string.format("Pontos: <b>%s</b>   Notas: %d/%d   Maior combo: %d", fmt(r.score), r.hits or 0, r.total or 0, r.maxCombo or 0))
+	for _, l in ipairs(r.lines or {}) do
+		table.insert(lines, "• " .. l)
+	end
+	for _, m in ipairs(r.missions or {}) do
+		table.insert(lines, "<font color='#5dff7a'>✔ Missão concluída: " .. m .. "</font>")
+	end
+	Ui.modal({ title = (r.songName or "") .. " — " .. (r.venueName or ""), text = table.concat(lines, "<br/>"), close = "Continuar" })
+end
+
+function Hud.difficulty()
+	local buttons = {}
+	local cur = Hud.data and Hud.data.diff or 1
+	for i, d in ipairs(Config.Difficulties) do
+		table.insert(buttons, {
+			text = string.format("%s%s  —  %d trilhas, recompensa x%.2f", i == cur and "▶ " or "", d.name, d.lanes, d.mult),
+			cb = function()
+				Remotes.SetDifficulty:FireServer(i)
+			end,
+		})
+	end
+	Ui.modal({ title = "Dificuldade", text = "Vale só para você: cada músico da banda escolhe a sua.", buttons = buttons })
+end
+
+local function shop()
+	local buttons = {}
+	for _, v in pairs(Config.Monetization.GamePasses) do
+		if v.id ~= 0 then
+			table.insert(buttons, { text = "🎟 " .. v.name .. " — " .. v.desc, cb = function()
+				MarketplaceService:PromptGamePassPurchase(Players.LocalPlayer, v.id)
+			end })
+		end
+	end
+	for _, v in pairs(Config.Monetization.Products) do
+		if v.id ~= 0 then
+			table.insert(buttons, { text = "✨ " .. v.name .. " — " .. v.desc, cb = function()
+				MarketplaceService:PromptProductPurchase(Players.LocalPlayer, v.id)
+			end })
+		end
+	end
+	Ui.modal({ title = "Loja", text = "Só itens visuais. Nada aqui dá vantagem no jogo.", buttons = buttons })
+end
+
+local function hasShop()
+	for _, v in pairs(Config.Monetization.GamePasses) do
+		if v.id ~= 0 then
+			return true
+		end
+	end
+	for _, v in pairs(Config.Monetization.Products) do
+		if v.id ~= 0 then
+			return true
+		end
+	end
+	return false
+end
+
+local function refreshSolo()
+	if not soloBtn then
+		return
+	end
+	if workspace:GetAttribute("Solo") then
+		soloBtn.Text = "Voltar ao público"
+	else
+		soloBtn.Text = "Jogar sozinho"
+	end
+end
+
+function Hud.init(remotes)
+	Remotes = remotes
+	gui = Ui.gui("Hud", 5)
+	chips = new("Frame", { BackgroundTransparency = 1, Position = UDim2.fromOffset(10, 10), Size = UDim2.new(1, -20, 0, 34), Parent = gui })
+	new("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder, Parent = chips })
+	V.money = chip("DINHEIRO", Ui.C.green, 1)
+	V.fans = chip("FÃS", Ui.C.yel, 2)
+	V.rep = chip("REPUTAÇÃO", Ui.C.blue, 3)
+	V.skill = chip("HABILIDADE", Ui.C.ink, 4)
+	objective = Ui.label("🎯 Carregando...", 15, {
+		Position = UDim2.fromOffset(10, 50),
+		Size = UDim2.new(0.6, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Font = Enum.Font.GothamBold,
+		TextStrokeTransparency = 0.4,
+		Parent = gui,
+	})
+	toasts = new("Frame", { BackgroundTransparency = 1, AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 90), Size = UDim2.new(0, 420, 0, 260), Parent = gui })
+	new("UISizeConstraint", { MaxSize = Vector2.new(420, 260), Parent = toasts })
+	new("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder, Parent = toasts })
+
+	buttons = new("Frame", { BackgroundTransparency = 1, AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -10, 0, 50), Size = UDim2.fromOffset(170, 220), Parent = gui })
+	new("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder, Parent = buttons })
+	local function btn(text, order, cb)
+		local b = Ui.button(text, cb, { Size = UDim2.new(1, 0, 0, 38), LayoutOrder = order, TextSize = 15, BackgroundTransparency = 0.1 })
+		b.Parent = buttons
+		return b
+	end
+	btn("Banda", 1, function()
+		if Hud.onBand then
+			Hud.onBand()
+		end
+	end)
+	btn("Dificuldade", 2, Hud.difficulty)
+	soloBtn = btn("Jogar sozinho", 3, function()
+		if workspace:GetAttribute("Solo") then
+			Ui.modal({ title = "Voltar ao público", text = "Você vai para um servidor aberto, com outros jogadores. Seu progresso vai junto.", buttons = { { text = "Ir agora", cb = function()
+				Remotes.PlaySolo:FireServer("public")
+			end } } })
+		else
+			Ui.modal({ title = "Jogar sozinho", text = "Você vai para um servidor só seu: a cidade inteira para você e mais ninguém. Seu progresso vai junto. (O multiplayer é opcional: aqui no servidor público você também pode tocar sozinho sem formar banda.)", buttons = { { text = "Ir para um servidor só meu", cb = function()
+				Remotes.PlaySolo:FireServer("solo")
+			end } } })
+		end
+	end)
+	if hasShop() then
+		btn("Loja", 4, shop)
+	end
+	refreshSolo()
+	workspace:GetAttributeChangedSignal("Solo"):Connect(refreshSolo)
+end
+
+return Hud
+]]></ProtectedString></Properties></Item>
+<Item class="LocalScript" referent="RBX00000010"><Properties><string name="Name">Main</string><ProtectedString name="Source"><![CDATA[-- Ponto de entrada do cliente: liga HUD, banda, minigame de ritmo e animações aos eventos do servidor.
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local folder = ReplicatedStorage:WaitForChild("Remotes")
+local Remotes = setmetatable({}, {
+	__index = function(t, k)
+		local e = folder:WaitForChild(k)
+		rawset(t, k, e)
+		return e
+	end,
+})
+
+local Hud = require(script.Parent:WaitForChild("Hud"))
+local BandMenu = require(script.Parent:WaitForChild("BandMenu"))
+local Rhythm = require(script.Parent:WaitForChild("Rhythm"))
+local StageAnimator = require(script.Parent:WaitForChild("StageAnimator"))
+
+Hud.init(Remotes)
+BandMenu.init(Remotes, Hud)
+Rhythm.init(Remotes, Hud)
+StageAnimator.init()
+Hud.onBand = BandMenu.open
+
+Remotes.Notify.OnClientEvent:Connect(Hud.toast)
+Remotes.Data.OnClientEvent:Connect(Hud.setData)
+Remotes.BandUpdate.OnClientEvent:Connect(BandMenu.update)
+Remotes.BandInvite.OnClientEvent:Connect(BandMenu.invite)
+Remotes.OpenVenue.OnClientEvent:Connect(function(info)
+	if not Rhythm.active then
+		Hud.venue(info)
+	end
+end)
+Remotes.GigStart.OnClientEvent:Connect(Rhythm.start)
+Remotes.GigState.OnClientEvent:Connect(function(s)
+	StageAnimator.state(s)
+	Rhythm.state(s)
+end)
+Remotes.GigEnd.OnClientEvent:Connect(Rhythm.finish)
+
+Hud.toast("Bem-vindo! Vá até a Praça (siga a rua) e toque no estojo para ganhar seus primeiros trocados.")
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="RBX00000011"><Properties><string name="Name">Rhythm</string><ProtectedString name="Source"><![CDATA[-- Minigame de ritmo: pista com notas caindo, entrada por teclado/controle/toque, música sincronizada
+-- com o relógio do servidor e envio dos acertos para validação.
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local SoundService = game:GetService("SoundService")
+local UserInputService = game:GetService("UserInputService")
+local ContextActionService = game:GetService("ContextActionService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Config = require(ReplicatedStorage.Shared.Config)
+local Chart = require(ReplicatedStorage.Shared.Chart)
+local Rules = require(ReplicatedStorage.Shared.Rules)
+local Ui = require(script.Parent.Ui)
+local new = Ui.new
+
+local Rhythm = { active = nil }
+local Remotes, Hud
+local player = Players.LocalPlayer
+
+local HIT_Y = 0.86 -- altura da linha de acerto na pista (proporção)
+local KEYS = {
+	{ Enum.KeyCode.A, Enum.KeyCode.One, Enum.KeyCode.DPadLeft },
+	{ Enum.KeyCode.S, Enum.KeyCode.Two, Enum.KeyCode.DPadUp },
+	{ Enum.KeyCode.D, Enum.KeyCode.Three, Enum.KeyCode.ButtonX },
+	{ Enum.KeyCode.F, Enum.KeyCode.Four, Enum.KeyCode.ButtonY },
+	{ Enum.KeyCode.G, Enum.KeyCode.Five, Enum.KeyCode.ButtonB },
+}
+local KEY_LABEL = { "A", "S", "D", "F", "G" }
+local OD_KEYS = { Enum.KeyCode.Space, Enum.KeyCode.ButtonR1, Enum.KeyCode.ButtonL1, Enum.KeyCode.ButtonR2, Enum.KeyCode.ButtonL2 }
+local QUIT_KEYS = { Enum.KeyCode.Backspace, Enum.KeyCode.ButtonSelect }
+
+local function controls()
+	local ok, pm = pcall(function()
+		return require(player:WaitForChild("PlayerScripts"):WaitForChild("PlayerModule"))
+	end)
+	if ok and pm then
+		return pm:GetControls()
+	end
+	return nil
+end
+
+local function songTime(g)
+	return workspace:GetServerTimeNow() - g.start
+end
+
+local function fmtTime(s)
+	s = math.max(0, math.floor(s))
+	return string.format("%d:%02d", math.floor(s / 60), s % 60)
+end
+
+-- ===== montagem da tela =====
+local function buildGui(g)
+	local gui = Ui.gui("Ritmo", 10)
+	g.gui = gui
+	local lanes = g.chart.lanes
+	local hw = new("Frame", {
+		Name = "Pista",
+		AnchorPoint = Vector2.new(0.5, 1),
+		Position = UDim2.new(0.5, 0, 1, -8),
+		Size = UDim2.new(0, 74 * lanes, 0.8, 0),
+		BackgroundColor3 = Color3.fromRGB(12, 10, 9),
+		BackgroundTransparency = 0.25,
+		ClipsDescendants = true,
+		Parent = gui,
+	})
+	new("UISizeConstraint", { MaxSize = Vector2.new(74 * lanes, 700), Parent = hw })
+	Ui.corner(hw, 10)
+	Ui.stroke(hw, Ui.C.edge, 3)
+	g.hw = hw
+	-- separadores de trilha
+	for i = 1, lanes - 1 do
+		new("Frame", { Size = UDim2.new(0, 2, 1, 0), Position = UDim2.new(i / lanes, -1, 0, 0), BackgroundColor3 = Color3.fromRGB(60, 52, 46), BorderSizePixel = 0, ZIndex = 1, Parent = hw })
+	end
+	-- linhas de compasso (reaproveitadas)
+	g.beatLines = {}
+	for i = 1, 12 do
+		g.beatLines[i] = new("Frame", { Size = UDim2.new(1, 0, 0, 2), BackgroundColor3 = Color3.fromRGB(90, 80, 70), BackgroundTransparency = 0.5, BorderSizePixel = 0, ZIndex = 1, Visible = false, Parent = hw })
+	end
+	-- linha de acerto e "botões" de cada trilha
+	new("Frame", { Size = UDim2.new(1, 0, 0, 3), Position = UDim2.new(0, 0, HIT_Y, -1), BackgroundColor3 = Ui.C.ink, BorderSizePixel = 0, ZIndex = 2, Parent = hw })
+	g.pads = {}
+	for i = 1, lanes do
+		local pad = new("Frame", {
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			Position = UDim2.new((i - 0.5) / lanes, 0, HIT_Y, 0),
+			Size = UDim2.fromOffset(54, 54),
+			BackgroundColor3 = Ui.LANE[i],
+			BackgroundTransparency = 0.75,
+			ZIndex = 2,
+			Parent = hw,
+		})
+		Ui.corner(pad, 27)
+		Ui.stroke(pad, Ui.LANE[i], 3)
+		local keyLabel = UserInputService.GamepadEnabled and "" or KEY_LABEL[i]
+		Ui.label(keyLabel, 18, { Size = UDim2.fromScale(1, 1), Font = Enum.Font.GothamBlack, ZIndex = 3, Parent = pad })
+		g.pads[i] = pad
+	end
+	g.noteLayer = new("Frame", { BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), ZIndex = 4, Parent = hw })
+
+	-- painel lateral: pontos, multiplicador, combo, desempenho, overdrive, tempo
+	local side = new("Frame", { AnchorPoint = Vector2.new(1, 1), Position = UDim2.new(0.5, -74 * lanes / 2 - 12, 1, -8), Size = UDim2.fromOffset(200, 250), BackgroundColor3 = Ui.C.bg, BackgroundTransparency = 0.15, Parent = gui })
+	Ui.corner(side, 10)
+	Ui.stroke(side)
+	Ui.pad(side, 10)
+	new("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder, Parent = side })
+	local function line(order, size, color)
+		return Ui.label("", size, { Size = UDim2.new(1, 0, 0, size + 4), TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = color or Ui.C.ink, Font = Enum.Font.GothamBlack, LayoutOrder = order, Parent = side })
+	end
+	g.lScore = line(1, 26, Ui.C.yel)
+	g.lMult = line(2, 18)
+	g.lCombo = line(3, 15, Ui.C.mute)
+	local function bar(order, title, color)
+		Ui.label(title, 11, { Size = UDim2.new(1, 0, 0, 12), TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = Ui.C.mute, Font = Enum.Font.GothamBold, LayoutOrder = order, Parent = side })
+		local back = new("Frame", { Size = UDim2.new(1, 0, 0, 14), BackgroundColor3 = Ui.C.dark, LayoutOrder = order + 1, Parent = side })
+		Ui.corner(back, 7)
+		local fill = new("Frame", { Size = UDim2.fromScale(0.5, 1), BackgroundColor3 = color, Parent = back })
+		Ui.corner(fill, 7)
+		return fill
+	end
+	g.fMeter = bar(4, "DESEMPENHO", Ui.C.green)
+	g.fOd = bar(6, "OVERDRIVE (" .. (UserInputService.GamepadEnabled and "R1" or "Espaço") .. ")", Ui.C.blue)
+	g.lTime = line(8, 15, Ui.C.mute)
+
+	-- placar da banda (vem do servidor)
+	g.board = Ui.label("", 13, { AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(0.5, 74 * lanes / 2 + 12, 1, -8), Size = UDim2.fromOffset(210, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundColor3 = Ui.C.bg, BackgroundTransparency = 0.15, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, RichText = true, Visible = false, Parent = gui })
+	Ui.corner(g.board, 10)
+	Ui.pad(g.board, 10)
+
+	-- título e contagem
+	Ui.label(string.format("%s — %s", g.song.name, g.data.venueName), 20, { AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 8), Size = UDim2.new(0.8, 0, 0, 26), Font = Enum.Font.Bangers, TextColor3 = Ui.C.yel, TextStrokeTransparency = 0.3, Parent = gui })
+	g.count = Ui.label("", 90, { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.4), Size = UDim2.fromOffset(300, 120), Font = Enum.Font.Bangers, TextColor3 = Ui.C.yel, TextStrokeTransparency = 0.2, ZIndex = 10, Parent = gui })
+	g.feedback = Ui.label("", 30, { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, 0, 0.3, 0), Size = UDim2.fromOffset(300, 40), Font = Enum.Font.Bangers, TextColor3 = Ui.C.blue, TextStrokeTransparency = 0.2, ZIndex = 10, Parent = gui })
+
+	-- sair
+	local quit = Ui.button("Sair (" .. (UserInputService.GamepadEnabled and "Select" or "Backspace") .. ")", function()
+		Rhythm.quit()
+	end, { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -10, 0, 8), Size = UDim2.fromOffset(150, 34), TextSize = 14, Selectable = false })
+	quit.Parent = gui
+
+	-- toque: botões grandes abaixo de cada trilha e um de overdrive
+	if UserInputService.TouchEnabled then
+		for i = 1, lanes do
+			local b = new("TextButton", {
+				Text = "",
+				AutoButtonColor = false,
+				BackgroundTransparency = 1,
+				AnchorPoint = Vector2.new(0.5, 0.5),
+				Position = UDim2.new((i - 0.5) / lanes, 0, HIT_Y, 0),
+				Size = UDim2.new(1 / lanes, -2, 0.28, 0),
+				ZIndex = 6,
+				Parent = hw,
+			})
+			b.InputBegan:Connect(function(input)
+				if input.UserInputType == Enum.UserInputType.Touch then
+					Rhythm.press(i)
+				end
+			end)
+		end
+		local od = Ui.button("OVERDRIVE", function()
+			Rhythm.overdrive()
+		end, { AnchorPoint = Vector2.new(1, 1), Position = UDim2.new(1, -10, 1, -10), Size = UDim2.fromOffset(130, 60), BackgroundColor3 = Color3.fromRGB(20, 50, 70), TextSize = 16 })
+		od.Parent = gui
+	end
+end
+
+-- ===== áudio =====
+local function setupAudio(g)
+	if g.song.soundId ~= "" then
+		local s = new("Sound", { Name = "MusicaLocal", SoundId = g.song.soundId, Volume = 0.8, Parent = SoundService })
+		g.sound = s
+	else
+		g.click = new("Sound", { SoundId = "rbxasset://sounds/electronicpingshort.wav", Volume = 0.35, Parent = SoundService })
+		g.lastBeat = -1
+	end
+end
+
+local function updateAudio(g, t)
+	if g.sound then
+		if t >= 0 and not g.sound.IsPlaying and not g.ended then
+			g.sound.TimePosition = t
+			g.sound:Play()
+		elseif g.sound.IsPlaying and math.abs(g.sound.TimePosition - t) > 0.12 then
+			g.sound.TimePosition = t -- corrige desvio entre a música e o relógio do servidor
+		end
+	elseif g.click and t >= g.song.offset then
+		local b = math.floor((t - g.song.offset) / g.chart.beat)
+		if b > g.lastBeat and t < g.chart.endT then
+			g.lastBeat = b
+			g.click.PlaybackSpeed = (b % 4 == 0) and 1.25 or 1
+			SoundService:PlayLocalSound(g.click)
+		end
+	end
+	-- os músicos ouvem a própria cópia sincronizada; o som do palco (para a plateia) fica mudo aqui
+	local venue = workspace:FindFirstChild("City") and workspace.City:FindFirstChild("Venues") and workspace.City.Venues:FindFirstChild(g.data.venueId)
+	if venue then
+		local stageSound = venue:FindFirstChild("MusicaDoShow", true)
+		if stageSound and stageSound.Volume > 0 then
+			stageSound.Volume = 0
+		end
+	end
+end
+
+-- ===== notas =====
+local function noteFrame(g, i, n)
+	local lanes = g.chart.lanes
+	local f = new("Frame", {
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Size = UDim2.fromOffset(48, 22),
+		BackgroundColor3 = n.star and Color3.fromRGB(150, 235, 255) or Ui.LANE[n.lane + 1],
+		ZIndex = 4,
+		Parent = g.noteLayer,
+	})
+	f.Position = UDim2.new((n.lane + 0.5) / lanes, 0, 0, 0)
+	Ui.corner(f, 11)
+	Ui.stroke(f, n.star and Ui.C.ink or Color3.fromRGB(20, 18, 16), 2)
+	g.frames[i] = f
+	return f
+end
+
+local function drawNotes(g, t)
+	local c = g.chart
+	local lead = c.lead
+	-- avança o início da janela visível
+	while g.firstVisible <= c.total and c.notes[g.firstVisible].t < t - 0.35 do
+		local f = g.frames[g.firstVisible]
+		if f then
+			f:Destroy()
+			g.frames[g.firstVisible] = nil
+		end
+		g.firstVisible = g.firstVisible + 1
+	end
+	local od = g.st and g.st.odActive
+	local i = g.firstVisible
+	while i <= c.total do
+		local n = c.notes[i]
+		local dt = n.t - t
+		if dt > lead then
+			break
+		end
+		if g.hits[i] then
+			if g.frames[i] then
+				g.frames[i]:Destroy()
+				g.frames[i] = nil
+			end
+		else
+			local f = g.frames[i] or noteFrame(g, i, n)
+			f.Position = UDim2.new((n.lane + 0.5) / c.lanes, 0, HIT_Y * (1 - dt / lead), 0)
+			if od then
+				f.UIStroke.Color = Ui.C.blue
+			end
+			if dt < -c.window then
+				f.BackgroundTransparency = 0.6
+			end
+		end
+		i = i + 1
+	end
+	-- linhas de compasso
+	local beat = c.beat
+	local bt = math.ceil((t - 0.3) / beat)
+	for k = 1, #g.beatLines do
+		local lt = (bt + k - 1) * beat
+		local dt = lt - t
+		local ln = g.beatLines[k]
+		if dt <= lead and lt <= c.endT then
+			ln.Visible = true
+			ln.Position = UDim2.new(0, 0, HIT_Y * (1 - dt / lead), 0)
+			local isBar = ((bt + k - 1) % 4 == 0)
+			ln.BackgroundTransparency = isBar and 0.2 or 0.65
+		else
+			ln.Visible = false
+		end
+	end
+end
+
+local function flashPad(g, lane, good)
+	local pad = g.pads[lane]
+	if not pad then
+		return
+	end
+	pad.BackgroundTransparency = good and 0.05 or 0.5
+	pad.Size = UDim2.fromOffset(good and 62 or 54, good and 62 or 54)
+	task.delay(0.09, function()
+		if pad.Parent then
+			pad.BackgroundTransparency = 0.75
+			pad.Size = UDim2.fromOffset(54, 54)
+		end
+	end)
+end
+
+function Rhythm.press(lane)
+	local g = Rhythm.active
+	if not g or g.ended then
+		return
+	end
+	local t = songTime(g)
+	local c = g.chart
+	local best, bestD = nil, c.window
+	for i = g.firstVisible, c.total do
+		local n = c.notes[i]
+		if n.t - t > c.window then
+			break
+		end
+		if n.lane + 1 == lane and not g.hits[i] then
+			local d = math.abs(n.t - t)
+			if d <= bestD then
+				best, bestD = i, d
+			end
+		end
+	end
+	if best then
+		g.hits[best] = true
+		table.insert(g.pendingHits, best)
+		flashPad(g, lane, true)
+	else
+		flashPad(g, lane, false)
+	end
+end
+
+function Rhythm.overdrive()
+	local g = Rhythm.active
+	if not g or g.ended then
+		return
+	end
+	local t = songTime(g)
+	local st = Chart.simulate(g.chart, g.hits, g.od, t)
+	if st.odActive or st.energy < 0.5 then
+		return
+	end
+	table.insert(g.od, t)
+	table.insert(g.pendingOd, t)
+	g.feedback.Text = "OVERDRIVE!"
+	task.delay(1.2, function()
+		if g.feedback.Parent and g.feedback.Text == "OVERDRIVE!" then
+			g.feedback.Text = ""
+		end
+	end)
+end
+
+local function flush(g)
+	if #g.pendingHits == 0 and #g.pendingOd == 0 then
+		return
+	end
+	local hits, od = {}, {}
+	for i = 1, math.min(64, #g.pendingHits) do
+		hits[i] = g.pendingHits[i]
+	end
+	for i = 1, math.min(4, #g.pendingOd) do
+		od[i] = g.pendingOd[i]
+	end
+	local rest = {}
+	for i = #hits + 1, #g.pendingHits do
+		table.insert(rest, g.pendingHits[i])
+	end
+	local restOd = {}
+	for i = #od + 1, #g.pendingOd do
+		table.insert(restOd, g.pendingOd[i])
+	end
+	g.pendingHits, g.pendingOd = rest, restOd
+	Remotes.GigHits:FireServer(g.sid, hits, od)
+end
+
+local function updateStats(g, t)
+	local st = Chart.simulate(g.chart, g.hits, g.od, t)
+	g.st = st
+	g.lScore.Text = Hud.fmt(st.score)
+	g.lMult.Text = "x" .. st.mult .. (st.odActive and "  x2 OVERDRIVE" or "")
+	g.lMult.TextColor3 = st.odActive and Ui.C.blue or Ui.C.ink
+	g.lCombo.Text = "Combo " .. st.combo .. "   (" .. st.hits .. "/" .. g.chart.total .. ")"
+	g.fMeter.Size = UDim2.fromScale(math.clamp(g.hype or st.meter, 0, 1), 1)
+	local m = g.hype or st.meter
+	g.fMeter.BackgroundColor3 = m > 0.5 and Ui.C.green or (m > 0.25 and Ui.C.yel or Ui.C.red)
+	g.fOd.Size = UDim2.fromScale(math.clamp(st.energyShown, 0, 1), 1)
+	g.fOd.BackgroundTransparency = (st.energy >= 0.5 or st.odActive) and 0 or 0.4
+	g.lTime.Text = "Tempo " .. fmtTime(g.chart.endT - t)
+	if st.energy >= 0.5 and not st.odActive and not g.odHinted then
+		g.odHinted = true
+		g.feedback.Text = "OVERDRIVE PRONTO!"
+		task.delay(1.5, function()
+			if g.feedback.Parent and g.feedback.Text == "OVERDRIVE PRONTO!" then
+				g.feedback.Text = ""
+			end
+		end)
+	elseif st.energy < 0.5 then
+		g.odHinted = false
+	end
+end
+
+-- ===== entrada =====
+local function bindInput()
+	for i = 1, 5 do
+		ContextActionService:BindActionAtPriority("RotB_Lane" .. i, function(_, state)
+			if state == Enum.UserInputState.Begin then
+				local g = Rhythm.active
+				if g and i <= g.chart.lanes then
+					Rhythm.press(i)
+				end
+			end
+			return Enum.ContextActionResult.Sink
+		end, false, 3000, table.unpack(KEYS[i]))
+	end
+	ContextActionService:BindActionAtPriority("RotB_OD", function(_, state)
+		if state == Enum.UserInputState.Begin then
+			Rhythm.overdrive()
+		end
+		return Enum.ContextActionResult.Sink
+	end, false, 3000, table.unpack(OD_KEYS))
+	ContextActionService:BindActionAtPriority("RotB_Quit", function(_, state)
+		if state == Enum.UserInputState.Begin then
+			Rhythm.quit()
+		end
+		return Enum.ContextActionResult.Sink
+	end, false, 3000, table.unpack(QUIT_KEYS))
+end
+
+local function unbindInput()
+	for i = 1, 5 do
+		ContextActionService:UnbindAction("RotB_Lane" .. i)
+	end
+	ContextActionService:UnbindAction("RotB_OD")
+	ContextActionService:UnbindAction("RotB_Quit")
+end
+
+-- ===== ciclo de vida =====
+local function cleanup(g)
+	if g.ended then
+		return
+	end
+	g.ended = true
+	flush(g)
+	if g.conn then
+		g.conn:Disconnect()
+	end
+	unbindInput()
+	if g.sound then
+		g.sound:Stop()
+		g.sound:Destroy()
+	end
+	if g.click then
+		g.click:Destroy()
+	end
+	if g.gui then
+		g.gui:Destroy()
+	end
+	local cam = workspace.CurrentCamera
+	cam.CameraType = Enum.CameraType.Custom
+	local hum = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
+	if hum then
+		cam.CameraSubject = hum
+	end
+	if g.controls then
+		g.controls:Enable()
+	end
+	Hud.setVisible(true)
+	if Rhythm.active == g then
+		Rhythm.active = nil
+	end
+end
+
+function Rhythm.start(data)
+	if Rhythm.active then
+		cleanup(Rhythm.active)
+	end
+	Ui.closeModal()
+	local song = Rules.song(data.songId)
+	if not song then
+		return
+	end
+	local g = {
+		sid = data.sid,
+		data = data,
+		song = song,
+		start = data.start,
+		chart = Chart.generate(song, data.diff, data.roleIndex),
+		hits = {},
+		od = {},
+		pendingHits = {},
+		pendingOd = {},
+		frames = {},
+		firstVisible = 1,
+		ended = false,
+	}
+	Rhythm.active = g
+	Hud.setVisible(false)
+	buildGui(g)
+	setupAudio(g)
+	bindInput()
+	g.controls = controls()
+	if g.controls then
+		g.controls:Disable()
+	end
+	local cam = workspace.CurrentCamera
+	cam.CameraType = Enum.CameraType.Scriptable
+	cam.CFrame = data.camera
+	if #data.roster > 1 then
+		g.board.Visible = true
+		g.board.Text = "<b>" .. (data.bandName or "") .. "</b>"
+	end
+	local acc, sendAcc = 0, 0
+	g.conn = RunService.RenderStepped:Connect(function(dt)
+		local t = songTime(g)
+		if t < 0 then
+			g.count.Text = tostring(math.ceil(-t))
+		elseif t < 0.8 then
+			g.count.Text = "VAI!"
+		else
+			g.count.Text = ""
+		end
+		-- câmera balança de leve no ritmo
+		local b = (math.max(t, 0) / g.chart.beat) % 1
+		cam.CFrame = data.camera * CFrame.new(0, -0.25 * math.exp(-b * 6), 0)
+		updateAudio(g, t)
+		drawNotes(g, t)
+		acc = acc + dt
+		if acc >= 0.1 then
+			acc = 0
+			updateStats(g, t)
+		end
+		sendAcc = sendAcc + dt
+		if sendAcc >= 0.2 then
+			sendAcc = 0
+			flush(g)
+		end
+	end)
+end
+
+function Rhythm.state(s)
+	local g = Rhythm.active
+	if not g or s.venueId ~= g.data.venueId or s.ended or s.sid ~= g.sid then
+		return
+	end
+	g.hype = s.hype
+	if #s.board > 1 then
+		local lines = { "<b>" .. (g.data.bandName or "Banda") .. "</b>" }
+		for _, m in ipairs(s.board) do
+			local roleName = m.role
+			for _, r in ipairs(Config.Roles) do
+				if r.id == m.role then
+					roleName = r.name
+				end
+			end
+			table.insert(lines, string.format("%s <font color='#bfb3a5'>(%s)</font>  %s", m.name, roleName, Hud.fmt(m.score)))
+		end
+		g.board.Visible = true
+		g.board.Text = table.concat(lines, "<br/>")
+	end
+end
+
+function Rhythm.finish(r)
+	local g = Rhythm.active
+	if g and r.sid == g.sid then
+		cleanup(g)
+	end
+	Hud.results(r)
+end
+
+function Rhythm.quit()
+	local g = Rhythm.active
+	if not g or g.ended then
+		return
+	end
+	flush(g)
+	Remotes.GigQuit:FireServer()
+end
+
+function Rhythm.init(remotes, hud)
+	Remotes, Hud = remotes, hud
+	player.CharacterAdded:Connect(function()
+		-- se o personagem renascer no meio do show, devolve a câmera normal
+		local g = Rhythm.active
+		if g then
+			cleanup(g)
+		end
+	end)
+end
+
+return Rhythm
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="RBX00000012"><Properties><string name="Name">StageAnimator</string><ProtectedString name="Source"><![CDATA[-- Animação dos shows feita no cliente (sem arquivos de animação): músicos balançam e tocam no ritmo,
+-- a plateia pula e levanta os braços conforme a empolgação e as luzes pulsam na batida.
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+
+local Anim = {}
+local musicians = {} -- [character] = { joints = { {motor, baseC0, kind} }, role, start, bpm }
+local venues = {} -- [venueId] = { hype, start, bpm, crowd = {...}, lights = {...} }
+
+local function now()
+	return workspace:GetServerTimeNow()
+end
+
+-- ===== músicos =====
+local function joint(char, r15Part, r15Name, r6Name)
+	local p = char:FindFirstChild(r15Part)
+	local m = p and p:FindFirstChild(r15Name)
+	if not m then
+		local torso = char:FindFirstChild("Torso")
+		m = torso and torso:FindFirstChild(r6Name)
+	end
+	if m and m:IsA("Motor6D") then
+		return m
+	end
+	return nil
+end
+
+local function stopMusician(char)
+	local m = musicians[char]
+	if not m then
+		return
+	end
+	for _, j in ipairs(m.joints) do
+		if j.motor.Parent then
+			j.motor.C0 = j.base
+		end
+	end
+	musicians[char] = nil
+end
+
+local function startMusician(char)
+	stopMusician(char)
+	local role = char:GetAttribute("StageRole")
+	if not role then
+		return
+	end
+	local m = { role = role, start = char:GetAttribute("GigStart") or now(), bpm = char:GetAttribute("GigBpm") or 120, joints = {} }
+	local function add(kind, a, b, c)
+		local motor = joint(char, a, b, c)
+		if motor then
+			table.insert(m.joints, { motor = motor, base = motor.C0, kind = kind })
+		end
+	end
+	add("neck", "Head", "Neck", "Neck")
+	add("rarm", "RightUpperArm", "RightShoulder", "Right Shoulder")
+	add("larm", "LeftUpperArm", "LeftShoulder", "Left Shoulder")
+	musicians[char] = m
+end
+
+local function watchCharacter(char)
+	char:GetAttributeChangedSignal("StageRole"):Connect(function()
+		if char:GetAttribute("StageRole") then
+			task.wait() -- espera GigStart/GigBpm chegarem juntos
+			startMusician(char)
+		else
+			stopMusician(char)
+		end
+	end)
+	if char:GetAttribute("StageRole") then
+		startMusician(char)
+	end
+	char.AncestryChanged:Connect(function()
+		if not char.Parent then
+			musicians[char] = nil
+		end
+	end)
+end
+
+local function animateMusician(m, t)
+	local beat = 60 / m.bpm
+	local songT = t - m.start
+	if songT < 0 then
+		return
+	end
+	local ph = (songT / beat) % 1
+	local half = (songT / (beat / 2)) % 1
+	local pulse = math.exp(-ph * 5) -- pico em cada batida
+	for _, j in ipairs(m.joints) do
+		local off = CFrame.new()
+		if j.kind == "neck" then
+			off = CFrame.Angles(-0.25 * pulse, 0, 0)
+		elseif m.role == "drums" then
+			local hit = (j.kind == "rarm") and half or ((half + 0.5) % 1)
+			off = CFrame.Angles(0.6 + 0.7 * math.exp(-hit * 6), 0, 0)
+		elseif m.role == "vocal" then
+			if j.kind == "rarm" then
+				off = CFrame.Angles(1.6, 0, 0.2) -- segurando o microfone
+			else
+				off = CFrame.Angles(0.4 + 1.2 * math.max(0, math.sin(songT * math.pi / (beat * 4))), 0, 0)
+			end
+		else
+			-- guitarra/baixo: mão direita palheta em colcheias, mão esquerda no braço do instrumento
+			if j.kind == "rarm" then
+				off = CFrame.Angles(0.5 + 0.35 * math.sin(half * math.pi * 2), 0, 0)
+			else
+				off = CFrame.Angles(0.9, 0, -0.3)
+			end
+		end
+		j.motor.C0 = j.base * off
+	end
+end
+
+-- ===== plateia e luzes =====
+local function venueFolder(id)
+	local city = workspace:FindFirstChild("City")
+	local vf = city and city:FindFirstChild("Venues")
+	return vf and vf:FindFirstChild(id)
+end
+
+local function collectVenue(id)
+	local f = venueFolder(id)
+	if not f then
+		return nil
+	end
+	local v = { crowd = {}, lights = {} }
+	local plateia = f:FindFirstChild("Plateia", true)
+	if plateia then
+		for _, npc in ipairs(plateia:GetChildren()) do
+			if npc:IsA("Model") then
+				local pivot = npc:GetPivot()
+				local entry = { model = npc, base = pivot, seed = math.random() * 10, arms = {} }
+				for _, name in ipairs({ "ArmL", "ArmR" }) do
+					local a = npc:FindFirstChild(name)
+					if a then
+						table.insert(entry.arms, { part = a, rel = pivot:ToObjectSpace(a.CFrame), side = name == "ArmL" and -1 or 1 })
+					end
+				end
+				table.insert(v.crowd, entry)
+			end
+		end
+	end
+	local luzes = f:FindFirstChild("Luzes", true)
+	if luzes then
+		for _, l in ipairs(luzes:GetDescendants()) do
+			if l:IsA("SpotLight") or l:IsA("PointLight") then
+				table.insert(v.lights, { light = l, base = l.Brightness })
+			end
+		end
+	end
+	return v
+end
+
+local function stopVenue(id)
+	local v = venues[id]
+	if not v then
+		return
+	end
+	for _, e in ipairs(v.crowd) do
+		if e.model.Parent then
+			e.model:PivotTo(e.base)
+			for _, a in ipairs(e.arms) do
+				a.part.CFrame = e.base * a.rel
+			end
+		end
+	end
+	for _, l in ipairs(v.lights) do
+		if l.light.Parent then
+			l.light.Brightness = l.base
+		end
+	end
+	venues[id] = nil
+end
+
+function Anim.state(s)
+	if s.ended then
+		stopVenue(s.venueId)
+		return
+	end
+	local v = venues[s.venueId]
+	if not v then
+		v = collectVenue(s.venueId)
+		if not v then
+			return
+		end
+		venues[s.venueId] = v
+	end
+	v.hype, v.start, v.bpm = s.hype or 0.5, s.start, s.bpm or 120
+end
+
+local camPos = Vector3.new()
+local function animateVenue(v, t)
+	local songT = t - v.start
+	if songT < 0 then
+		return
+	end
+	local beat = 60 / v.bpm
+	local ph = (songT / beat) % 1
+	local pulse = math.exp(-ph * 5)
+	local hype = v.hype or 0.5
+	for _, e in ipairs(v.crowd) do
+		if (e.base.Position - camPos).Magnitude < 220 and e.model.Parent then
+			local jump = hype > 0.35 and (0.25 + 0.9 * hype) * math.abs(math.sin((songT / beat + e.seed) * math.pi)) or 0
+			local p = e.base * CFrame.new(0, jump, 0)
+			e.model:PivotTo(p)
+			local raise = hype > 0.6 and (1.8 + 0.6 * math.sin(songT * 3 + e.seed)) or (hype > 0.35 and 0.4 or 0)
+			for _, a in ipairs(e.arms) do
+				a.part.CFrame = p * a.rel * CFrame.new(0, 1, 0) * CFrame.Angles(0, 0, a.side * raise) * CFrame.new(0, -1, 0)
+			end
+		end
+	end
+	for _, l in ipairs(v.lights) do
+		if l.light.Parent then
+			l.light.Brightness = l.base * (0.55 + 0.9 * pulse * (0.5 + hype))
+		end
+	end
+end
+
+function Anim.init()
+	local function onPlayer(p)
+		p.CharacterAdded:Connect(watchCharacter)
+		if p.Character then
+			watchCharacter(p.Character)
+		end
+	end
+	Players.PlayerAdded:Connect(onPlayer)
+	for _, p in ipairs(Players:GetPlayers()) do
+		onPlayer(p)
+	end
+	RunService.RenderStepped:Connect(function()
+		local t = now()
+		camPos = workspace.CurrentCamera.CFrame.Position
+		for _, m in pairs(musicians) do
+			animateMusician(m, t)
+		end
+		for _, v in pairs(venues) do
+			animateVenue(v, t)
+		end
+	end)
+end
+
+return Anim
+]]></ProtectedString></Properties></Item>
+<Item class="ModuleScript" referent="RBX00000013"><Properties><string name="Name">Ui</string><ProtectedString name="Source"><![CDATA[-- Utilitários de interface: criação de elementos, estilo e janela modal navegável (mouse, toque e controle).
+local Players = game:GetService("Players")
+local GuiService = game:GetService("GuiService")
+local UserInputService = game:GetService("UserInputService")
+
+local Ui = {}
+Ui.C = {
+	bg = Color3.fromRGB(34, 29, 25),
+	edge = Color3.fromRGB(58, 50, 43),
+	ink = Color3.fromRGB(246, 239, 228),
+	mute = Color3.fromRGB(191, 179, 165),
+	yel = Color3.fromRGB(255, 210, 63),
+	red = Color3.fromRGB(255, 59, 47),
+	dark = Color3.fromRGB(21, 18, 15),
+	green = Color3.fromRGB(93, 255, 122),
+	blue = Color3.fromRGB(79, 216, 255),
+}
+Ui.LANE = {
+	Color3.fromRGB(63, 220, 90),
+	Color3.fromRGB(255, 59, 47),
+	Color3.fromRGB(255, 210, 63),
+	Color3.fromRGB(63, 140, 255),
+	Color3.fromRGB(255, 138, 31),
+}
+
+function Ui.new(class, props, children)
+	local o = Instance.new(class)
+	local parent = nil
+	for k, v in pairs(props or {}) do
+		if k == "Parent" then
+			parent = v
+		else
+			o[k] = v
+		end
+	end
+	for _, c in ipairs(children or {}) do
+		c.Parent = o
+	end
+	if parent then
+		o.Parent = parent
+	end
+	return o
+end
+local new = Ui.new
+
+function Ui.corner(o, r)
+	new("UICorner", { CornerRadius = UDim.new(0, r or 8), Parent = o })
+	return o
+end
+function Ui.stroke(o, c, t)
+	new("UIStroke", { Color = c or Ui.C.edge, Thickness = t or 2, ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Parent = o })
+	return o
+end
+function Ui.pad(o, px)
+	new("UIPadding", { PaddingTop = UDim.new(0, px), PaddingBottom = UDim.new(0, px), PaddingLeft = UDim.new(0, px), PaddingRight = UDim.new(0, px), Parent = o })
+	return o
+end
+
+function Ui.gui(name, order)
+	local pg = Players.LocalPlayer:WaitForChild("PlayerGui")
+	local old = pg:FindFirstChild(name)
+	if old then
+		old:Destroy()
+	end
+	return new("ScreenGui", { Name = name, ResetOnSpawn = false, DisplayOrder = order or 1, ZIndexBehavior = Enum.ZIndexBehavior.Sibling, IgnoreGuiInset = false, Parent = pg })
+end
+
+function Ui.label(text, size, props)
+	local l = new("TextLabel", { BackgroundTransparency = 1, Text = text, TextSize = size or 16, Font = Enum.Font.GothamMedium, TextColor3 = Ui.C.ink, TextWrapped = true })
+	for k, v in pairs(props or {}) do
+		l[k] = v
+	end
+	return l
+end
+
+function Ui.button(text, cb, props)
+	local b = new("TextButton", {
+		Text = text,
+		TextSize = 16,
+		Font = Enum.Font.GothamBold,
+		TextColor3 = Ui.C.ink,
+		BackgroundColor3 = Ui.C.bg,
+		AutoButtonColor = true,
+		Size = UDim2.new(1, 0, 0, 44),
+		Selectable = true,
+	})
+	for k, v in pairs(props or {}) do
+		b[k] = v
+	end
+	Ui.corner(b, 8)
+	Ui.stroke(b)
+	if cb then
+		b.Activated:Connect(cb)
+	end
+	return b
+end
+
+-- ===== janela modal =====
+local modalGui, current = nil, nil
+function Ui.closeModal()
+	if current then
+		current:Destroy()
+		current = nil
+	end
+	if GuiService.SelectedObject and not GuiService.SelectedObject:IsDescendantOf(game) then
+		GuiService.SelectedObject = nil
+	end
+end
+function Ui.modalOpen()
+	return current ~= nil
+end
+
+-- opts = { title, text, input = {placeholder, text, max}, buttons = { {text, cb, disabled, keep, hot} }, close = "Fechar" }
+function Ui.modal(opts)
+	if not modalGui then
+		modalGui = Ui.gui("Modal", 20)
+	end
+	Ui.closeModal()
+	local frame = new("Frame", {
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.new(0.92, 0, 0.86, 0),
+		BackgroundColor3 = Ui.C.bg,
+		Parent = modalGui,
+	})
+	new("UISizeConstraint", { MaxSize = Vector2.new(480, 620), Parent = frame })
+	Ui.corner(frame, 12)
+	Ui.stroke(frame, Ui.C.edge, 3)
+	Ui.pad(frame, 16)
+	new("UIListLayout", { Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder, Parent = frame })
+	local order = 0
+	local function nextOrder()
+		order = order + 1
+		return order
+	end
+	Ui.label(opts.title or "", 30, { Font = Enum.Font.Bangers, TextColor3 = Ui.C.yel, Size = UDim2.new(1, 0, 0, 34), TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = nextOrder(), Parent = frame })
+	if opts.text and opts.text ~= "" then
+		Ui.label(opts.text, 15, { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = Ui.C.mute, RichText = true, LayoutOrder = nextOrder(), Parent = frame })
+	end
+	local box = nil
+	if opts.input then
+		box = new("TextBox", {
+			PlaceholderText = opts.input.placeholder or "",
+			Text = opts.input.text or "",
+			ClearTextOnFocus = false,
+			TextSize = 18,
+			Font = Enum.Font.GothamBold,
+			TextColor3 = Ui.C.ink,
+			PlaceholderColor3 = Ui.C.mute,
+			BackgroundColor3 = Ui.C.dark,
+			Size = UDim2.new(1, 0, 0, 44),
+			LayoutOrder = nextOrder(),
+			Parent = frame,
+		})
+		Ui.corner(box, 8)
+		Ui.stroke(box)
+	end
+	local list = new("ScrollingFrame", {
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		Size = UDim2.new(1, 0, 1, -(order * 46 + 60)),
+		AutomaticCanvasSize = Enum.AutomaticSize.Y,
+		CanvasSize = UDim2.new(),
+		ScrollBarThickness = 6,
+		LayoutOrder = nextOrder(),
+		Parent = frame,
+	})
+	new("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder, Parent = list })
+	new("UIPadding", { PaddingRight = UDim.new(0, 8), PaddingTop = UDim.new(0, 2), PaddingLeft = UDim.new(0, 2), Parent = list })
+	local first = nil
+	for i, bd in ipairs(opts.buttons or {}) do
+		local b = Ui.button(bd.text, function()
+			if bd.disabled then
+				return
+			end
+			local value = box and box.Text or nil
+			if not bd.keep then
+				Ui.closeModal()
+			end
+			if bd.cb then
+				bd.cb(value)
+			end
+		end, { LayoutOrder = i, TextXAlignment = Enum.TextXAlignment.Left })
+		Ui.pad(b, 10)
+		b.Size = UDim2.new(1, -4, 0, 44)
+		if bd.disabled then
+			b.TextColor3 = Ui.C.mute
+			b.BackgroundTransparency = 0.4
+		end
+		if bd.hot then
+			b.BackgroundColor3 = Color3.fromRGB(70, 22, 18)
+			b.UIStroke.Color = Ui.C.red
+		end
+		b.Parent = list
+		first = first or b
+	end
+	local close = Ui.button(opts.close or "Fechar", Ui.closeModal, { LayoutOrder = nextOrder(), BackgroundTransparency = 1, TextColor3 = Ui.C.mute })
+	close.Parent = frame
+	current = frame
+	if UserInputService.GamepadEnabled then
+		GuiService.SelectedObject = first or close
+	end
+	return frame
+end
+
+return Ui
+]]></ProtectedString></Properties></Item>
+</Item>
+</Item>
+</Item>
+</roblox>
