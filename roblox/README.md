@@ -29,7 +29,6 @@ No Studio: **File → Game Settings → Security → Enable Studio Access to API
 | 9 | Botão **Dificuldade** | Fácil (3 trilhas) até Expert (5 trilhas) |
 | 10 | Com 2 jogadores: **Banda → Criar banda**, depois **Convidar jogador** | O outro recebe o convite; ao aceitar, os dois sobem juntos ao palco, cada um com seu instrumento |
 | 11 | Botão **Jogar sozinho** | No Studio aparece um aviso (só funciona com o jogo publicado). **Sem banda você já toca sozinho normalmente** |
-
 | 12 | Com um controle (Xbox ou compatível) conectado, botão **Controles → Controle comum** | Trilhas: ◀ ▲ X Y B (ou LT LB RB RT) · Overdrive: A ou ▼ · Sair: Select |
 | 13 | Com uma **guitarra** de jogo de ritmo, botão **Controles → Guitarra** | Segure o traste e **palhete** para tocar. Acordes exigem todos os trastes do acorde. Overdrive: Back/Select ou inclinar a guitarra. Sair: segure Back por 2 s |
 
