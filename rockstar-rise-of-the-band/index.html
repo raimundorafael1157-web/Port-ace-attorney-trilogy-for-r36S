@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Rockstar: Rise of the Band</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bungee&family=Rubik:wght@400;600;800&display=swap">
+<style>
+/* VOICE: barulhento, de garagem, cartaz de show colado no poste
+   IDEA: o HUD é fita gaffer e etiqueta de case de estrada; os menus são cases de equipamento
+   PICTURE: o próprio jogo 3D ocupa a tela toda
+   COLOUR and TYPE: asfalto #15120f, vermelho amplificador #ff3b2f, amarelo fita #ffd23f; Bungee (letreiro) + Rubik
+   LAYOUT: HUD nas bordas, painéis centrais; tudo empilha abaixo de 600px */
+:root{color-scheme:dark;--bg:#15120f;--ink:#f6efe4;--red:#ff3b2f;--yel:#ffd23f;--case:#221d19;--edge:#3a322b;--mute:#bfb3a5}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0;height:100%;overflow:hidden;background:var(--bg);color:var(--ink);font:16px/1.45 Rubik,system-ui,sans-serif;touch-action:none;user-select:none;-webkit-user-select:none}
+canvas#gl{position:fixed;inset:0;width:100%;height:100%;display:block}
+.hide{display:none!important}
+h1,h2,.sign{font-family:Bungee,Impact,sans-serif;font-weight:400}
+button{font:600 16px Rubik,system-ui,sans-serif;color:var(--ink);background:var(--case);border:2px solid var(--edge);border-radius:6px;padding:9px 14px;min-height:44px;cursor:pointer;text-align:left}
+button:focus-visible,button.sel{outline:3px solid var(--yel);outline-offset:1px;border-color:var(--yel)}
+button[aria-disabled=true]{opacity:.45}
+input{font:600 16px Rubik,sans-serif;width:100%;padding:9px 12px;border-radius:6px;border:2px solid var(--edge);background:#120f0d;color:var(--ink);user-select:text;-webkit-user-select:text}
+.sw{display:inline-block;width:16px;height:16px;border-radius:4px;border:2px solid #000;vertical-align:-3px;margin-right:8px}
+/* HUD */
+#hud{position:fixed;left:12px;top:12px;display:flex;flex-wrap:wrap;gap:8px;max-width:calc(100% - 210px);pointer-events:none}
+.tag{background:var(--case);border:2px solid var(--edge);border-radius:4px;padding:3px 10px;font-weight:800;white-space:nowrap;box-shadow:0 3px 0 #000}
+.tag b{color:var(--yel)}.tag.money b{color:#7dff8a}.tag.neg b{color:var(--red)}
+.tag.sta{display:flex;align-items:center;gap:6px}.tag.sta span{display:inline-block;width:60px;height:9px;background:#3a322b;border-radius:5px;overflow:hidden}.tag.sta i{display:block;height:100%;background:#4fd8ff}
+#goal{position:fixed;left:12px;top:56px;max-width:min(440px,calc(100% - 210px));background:var(--yel);color:#15120f;font-weight:600;font-size:14px;padding:6px 10px;border-radius:3px;transform:rotate(-.6deg);box-shadow:0 3px 0 #000;pointer-events:none}
+#goal::before{content:"Objetivo: ";font-weight:800}
+#mini{position:fixed;right:12px;top:12px;width:180px;height:180px;border:3px solid var(--edge);border-radius:8px;background:#0c0a09;box-shadow:0 4px 0 #000}
+#bPhone{position:fixed;right:12px;top:204px;width:180px;text-align:center;font-size:14px;min-height:38px;padding:6px}
+#prompt{position:fixed;left:50%;bottom:22px;transform:translateX(-50%);background:var(--red);color:#fff;font-weight:800;padding:10px 18px;border-radius:6px;box-shadow:0 4px 0 #000;white-space:nowrap;max-width:94vw;overflow:hidden;text-overflow:ellipsis;pointer-events:none}
+#toast{position:fixed;left:50%;top:16%;transform:translateX(-50%);width:min(680px,92vw);font-family:Bungee,Impact,sans-serif;font-size:clamp(17px,3.2vw,26px);line-height:1.15;color:var(--yel);text-shadow:0 3px 0 #000,0 0 18px #000;pointer-events:none;text-align:center;transition:opacity .4s;opacity:0;z-index:5}
+/* menus */
+.overlay{position:fixed;inset:0;display:grid;place-items:center;background:rgba(10,8,6,.6);padding:14px;overflow:auto;z-index:4}
+.panel{width:min(600px,100%);max-height:calc(100vh - 28px);overflow:auto;background:var(--case);border:3px solid var(--edge);border-radius:10px;padding:18px 20px;box-shadow:0 8px 0 #000;position:relative}
+.panel h2{margin:0 0 6px;font-size:clamp(22px,5vw,32px);line-height:1.05;color:var(--yel);text-wrap:balance}
+.panel h3{margin:0 0 8px;font-size:18px}.panel h4{margin:12px 0 4px;color:var(--yel);font-size:14px}
+.panel p{margin:4px 0 12px;color:#d9cfc2}
+#mTabs{display:flex;gap:6px;overflow-x:auto;margin:-4px 0 12px;padding-bottom:4px}
+#mTabs .tab{flex:none;min-height:36px;padding:5px 12px;font-size:14px}#mTabs .tab.on{background:var(--yel);color:#15120f;border-color:var(--yel)}
+.list{display:grid;gap:7px;margin-top:10px}
+.list button{display:flex;justify-content:space-between;gap:12px;align-items:center;width:100%}
+.list button small{font-weight:400;color:var(--mute);font-size:13px;text-align:right}
+.list button.hot{border-color:var(--red);background:#3a1612}
+.list button.ghost{background:transparent;justify-content:center;color:var(--mute)}
+#mHint{font-size:12px;color:var(--mute);margin-top:10px;text-align:center}
+.kv{display:flex;justify-content:space-between;gap:10px;font-size:14px;padding:3px 0;border-bottom:1px dashed #3a322b}.kv b{text-align:right}
+.bar{display:block;height:8px;background:#3a322b;border-radius:4px;overflow:hidden;margin:3px 0 6px}.bar i{display:block;height:100%}
+.cols{display:grid;grid-template-columns:1fr 1fr;gap:18px}
+.badge{background:var(--red);color:#fff!important;font-weight:800;padding:8px 10px;border-radius:5px}
+.quote{font-style:italic;font-size:17px}.small{font-size:13px!important;color:var(--mute)!important}
+.fld{display:block;font-size:13px;color:var(--mute);margin-bottom:10px}
+#bigMap{width:100%;max-width:420px;aspect-ratio:1;display:block;margin:0 auto 6px;border:3px solid var(--edge);border-radius:8px}
+.big{font-family:Bungee,Impact,sans-serif;font-size:40px;color:var(--yel);letter-spacing:.1em;text-align:center}
+.grid2{display:grid;grid-template-columns:1fr auto;gap:4px 16px;margin:8px 0 4px;font-size:15px}
+.grid2 span:nth-child(even){text-align:right;font-weight:800}
+/* tela inicial */
+#title{background:radial-gradient(ellipse at 50% 130%,rgba(120,26,18,.85) 0%,rgba(21,18,15,.55) 65%);place-items:center start;padding-left:max(4vw,14px)}
+#title .panel{width:min(520px,100%)}
+#title h1{font-size:clamp(38px,8vw,64px);line-height:.95;margin:4px 0 2px;color:var(--red);text-shadow:4px 4px 0 var(--yel),7px 7px 0 #000}
+#title .sub{font-family:Bungee,Impact,sans-serif;color:var(--yel);font-size:clamp(16px,3vw,22px);margin-bottom:8px}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.pick{display:flex;flex-wrap:wrap;gap:6px;margin:3px 0 9px}
+.pick button{min-height:34px;min-width:34px;padding:4px 9px;font-size:13px}
+.pick button.on{outline:3px solid var(--yel)}
+.row{display:flex;gap:10px;flex-wrap:wrap;margin-top:8px}.row button{flex:1;text-align:center;min-width:150px}
+#bNew{background:var(--red);border-color:#000}
+.keys{font-size:12.5px;color:var(--mute);margin-top:12px;display:grid;grid-template-columns:1fr 1fr;gap:3px 14px}
+kbd{font:700 11px Rubik,sans-serif;background:#120f0d;border:1px solid var(--edge);border-bottom-width:3px;border-radius:4px;padding:0 5px;color:var(--yel)}
+/* apresentação */
+#gig{position:fixed;inset:0;pointer-events:none}
+#gig .score{position:absolute;right:16px;top:12px;text-align:right}
+#gig .n{font-family:Bungee,Impact,sans-serif;font-size:clamp(24px,5vw,40px);color:var(--yel);text-shadow:0 3px 0 #000}
+#gig .m{font-weight:800;font-size:20px;text-shadow:0 2px 0 #000}
+#gig .left{position:absolute;left:16px;top:12px;max-width:48vw}
+#gSong{font-family:Bungee,Impact,sans-serif;font-size:18px;text-shadow:0 2px 0 #000}
+#gVenue,#gLanes{font-size:13px;color:#d9cfc2;text-shadow:0 1px 0 #000}
+#gTime{font-family:Bungee,Impact,sans-serif;font-size:20px;text-shadow:0 2px 0 #000}
+#gTarget{font-weight:800;color:var(--red);text-shadow:0 1px 0 #000}
+.meter{width:200px;max-width:40vw;height:14px;border:2px solid #000;border-radius:7px;background:#2a2420;margin-top:4px;overflow:hidden}
+.meter i{display:block;height:100%;width:60%;background:linear-gradient(90deg,#ff3b2f,#ffd23f 50%,#5dff7a);transition:width .15s}
+.meter.en i{background:#4fd8ff}.meter.danger{animation:blink .4s infinite alternate}
+@keyframes blink{to{border-color:var(--red)}}
+#gig .lbl{font-size:12px;font-weight:800;margin-top:6px;text-shadow:0 1px 0 #000}
+#gPop{position:absolute;left:50%;top:30%;transform:translate(-50%,-50%);font-family:Bungee,Impact,sans-serif;font-size:clamp(20px,4vw,34px);color:#fff;text-shadow:0 3px 0 #000,0 0 14px var(--red);opacity:0;white-space:nowrap}
+#gPop.go{animation:pop 1s ease-out}
+@keyframes pop{0%{opacity:0;transform:translate(-50%,-30%) scale(.7)}15%{opacity:1;transform:translate(-50%,-50%) scale(1.1)}80%{opacity:1}100%{opacity:0;transform:translate(-50%,-70%)}}
+#prog{position:absolute;left:0;bottom:0;height:5px;background:var(--yel);width:0}
+#pads{position:absolute;left:0;right:0;bottom:12px;display:flex;justify-content:center;gap:7px;pointer-events:auto;padding:0 8px}
+#pads button{flex:1;max-width:80px;height:70px;border-radius:12px;border-width:3px;text-align:center;font-family:Bungee,sans-serif;font-size:17px;background:rgba(21,18,15,.75)}
+#pads .odb{border-color:#4fd8ff;color:#4fd8ff;max-width:60px}
+#touch{position:fixed;inset:0;pointer-events:none}
+#stick{position:absolute;left:22px;bottom:22px;width:130px;height:130px;border-radius:50%;background:rgba(255,255,255,.08);border:3px solid rgba(255,255,255,.25);pointer-events:auto;touch-action:none}
+#stick i{position:absolute;left:37px;top:37px;width:50px;height:50px;border-radius:50%;background:rgba(255,210,63,.75)}
+#act{position:absolute;right:26px;bottom:34px;width:84px;height:84px;border-radius:50%;text-align:center;font-family:Bungee,sans-serif;background:var(--red);pointer-events:auto;border-color:#000}
+#tPhone{position:absolute;right:122px;bottom:40px;border-radius:30px;pointer-events:auto;font-size:14px}
+body.touch #prompt{bottom:150px}
+@media(max-width:600px){#mini{width:112px;height:112px}#bPhone{display:none}#hud{max-width:calc(100% - 135px)}#goal{max-width:calc(100% - 24px);top:auto;bottom:170px;font-size:13px}.cols,.two,.keys{grid-template-columns:1fr}#title{place-items:center}.tag{font-size:13px;padding:2px 7px}}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+
+<div id="hud" class="hide">
+  <span class="tag money">$ <b id="hMoney">0</b></span>
+  <span class="tag">Fãs <b id="hFans">0</b></span>
+  <span class="tag">Rep. <b id="hRep">0</b></span>
+  <span class="tag">Dia <b id="hDay">1</b></span>
+  <span class="tag sta">Disposição <span><i id="hSta"></i></span></span>
+</div>
+<div id="goal" class="hide"></div>
+<canvas id="mini" class="hide" width="360" height="360"></canvas>
+<button id="bPhone" class="hide">Celular · Tab</button>
+<div id="prompt" class="hide"></div>
+<div id="toast"></div>
+
+<div id="touch" class="hide"><div id="stick"><i></i></div><button id="tPhone">Celular</button><button id="act">OK</button></div>
+
+<div id="gig" class="hide">
+  <div class="left">
+    <div id="gSong">—</div>
+    <div id="gVenue">—</div>
+    <div id="gTime">0:00</div>
+    <div id="gTarget"></div>
+    <div class="lbl">Desempenho</div><div class="meter" id="gRock"><i></i></div>
+    <div class="lbl">Overdrive <span id="gEnTip"></span></div><div class="meter en" id="gEn"><i style="width:0"></i></div>
+    <div id="gLanes"></div>
+  </div>
+  <div class="score"><div class="n" id="gScore">0</div><div class="m" id="gMult">x1</div><div class="m" id="gCombo"></div></div>
+  <div id="gPop"></div>
+  <div id="prog"></div>
+  <div id="pads" class="hide"></div>
+</div>
+
+<div id="menu" class="overlay hide"><div class="panel"><div id="mTabs"></div><h2 id="mTitle"></h2><div id="mDesc"></div><div class="list" id="mList"></div><div id="mHint"></div></div></div>
+
+<div id="title" class="overlay">
+  <div class="panel">
+    <h1>Rockstar</h1>
+    <div class="sub">Rise of the Band</div>
+    <p>Você é um guitarrista desconhecido com $60 no bolso. Toque na rua, lote bares, contrate músicos, grave álbuns e chegue ao Festival Arena.</p>
+    <div class="two">
+      <label class="fld">Nome artístico<input id="tArtist" maxlength="20" value="Raio"></label>
+      <label class="fld">Nome da banda<input id="tBand" maxlength="24" value="Os Polígonos"></label>
+    </div>
+    <div class="fld">Pele</div><div class="pick" id="pkSkin"></div>
+    <div class="fld">Cabelo</div><div class="pick" id="pkHair"></div><div class="pick" id="pkHairCol"></div>
+    <div class="fld">Camisa</div><div class="pick" id="pkShirt"></div>
+    <div class="row"><button id="bNew">Nova carreira</button><button id="bCont" class="hide">Continuar carreira</button></div>
+    <p id="tWarn" class="small hide">Uma nova carreira substitui o save atual.</p>
+    <div class="keys">
+      <div><kbd>WASD</kbd>/<kbd>setas</kbd> andar · <kbd>Shift</kbd> correr</div>
+      <div><kbd>E</kbd>/<kbd>Enter</kbd> interagir · <kbd>Tab</kbd> celular</div>
+      <div><kbd>Q</kbd> <kbd>R</kbd> ou arrastar: girar câmera</div>
+      <div><kbd>M</kbd> mapa · <kbd>Esc</kbd> voltar</div>
+      <div>Show: <kbd>A</kbd><kbd>S</kbd><kbd>D</kbd><kbd>F</kbd><kbd>G</kbd> ou <kbd>1</kbd>–<kbd>5</kbd></div>
+      <div><kbd>Espaço</kbd> no show: Overdrive</div>
+    </div>
+  </div>
+</div>
+
+<script src="lib/three.min.js"></script>
+<script src="js/util.js"></script>
+<script src="js/data.js"></script>
+<script src="js/state.js"></script>
+<script src="js/audio.js"></script>
+<script src="js/models.js"></script>
+<script src="js/world.js"></script>
+<script src="js/gig.js"></script>
+<script src="js/input.js"></script>
+<script src="js/ui.js"></script>
+<script src="js/main.js"></script>
+</body>
+</html>
