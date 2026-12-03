@@ -105,6 +105,45 @@ check(Rules.objective(pm):find("dominaram") ~= nil, "solo termina tudo sem multi
 check(Rules.skill(0) == 1 and Rules.skill(40) == 2 and Rules.skill(1e9) == 10, "níveis de habilidade")
 local old = { money = 5, fans = 1, rep = 0, xp = 0, stats = { gigs = 1 }, best = {}, cool = {}, missions = {} }
 Rules.migrate(old)
-check(old.busk and old.stats.busks == 0 and old.diff == 1, "save antigo é completado")
+check(old.busk and old.stats.busks == 0 and old.diff == 1 and old.input == "pad", "save antigo é completado")
+
+-- 8. modo guitarra: segurar trastes + palhetar
+do
+	local c = { window = 0.1, lanes = 5, total = 4, notes = {
+		{ t = 1.0, lane = 2 },
+		{ t = 2.0, lane = 0 }, { t = 2.0, lane = 2 },
+		{ t = 3.0, lane = 4 },
+	} }
+	local function m(held, t, hits) return Chart.strumMatch(c, hits or {}, held, t, 1) end
+	local r = m({ [2] = true }, 1.05)
+	check(r and #r == 1 and r[1] == 1, "nota simples com o traste certo")
+	r = m({ [0] = true, [2] = true }, 1.0)
+	check(r and r[1] == 1, "segurar trastes mais baixos é permitido")
+	check(m({ [3] = true }, 1.0) == nil, "traste errado erra")
+	check(m({ [2] = true, [3] = true }, 1.0) == nil, "traste mais alto segurado erra a nota")
+	check(m({ [2] = true }, 1.2) == nil, "palhetada fora da janela erra")
+	check(m({}, 1.0) == nil, "palhetar sem traste erra")
+	r = m({ [0] = true, [2] = true }, 2.0, { [1] = true })
+	check(r and #r == 2, "acorde completo acerta as duas notas")
+	check(m({ [2] = true }, 2.0, { [1] = true }) == nil, "acorde incompleto erra")
+	check(m({ [0] = true, [1] = true, [2] = true }, 2.0, { [1] = true }) == nil, "acorde com traste a mais erra")
+	r = m({ [4] = true }, 3.0, { [1] = true, [2] = true, [3] = true })
+	check(r and r[1] == 4, "pula notas já acertadas")
+	-- em uma música real: tocar perfeitamente pela palhetada dá 100%
+	local song = Config.Songs[4]
+	for d = 1, 4 do
+		local ch = Chart.generate(song, d, 1)
+		local hits, i = {}, 1
+		while i <= ch.total do
+			local held, j = {}, i
+			while j <= ch.total and ch.notes[j].t == ch.notes[i].t do held[ch.notes[j].lane] = true; j = j + 1 end
+			local got = Chart.strumMatch(ch, hits, held, ch.notes[i].t, 1)
+			check(got and #got == j - i, "palhetada perfeita acerta tudo (dif " .. d .. ")")
+			for _, k in ipairs(got or {}) do hits[k] = true end
+			i = j
+		end
+		check(Chart.simulate(ch, hits, {}, 1e9).accuracy == 1, "precisão 100% na palhetada")
+	end
+end
 
 print(("OK: %d verificações passaram"):format(passed))

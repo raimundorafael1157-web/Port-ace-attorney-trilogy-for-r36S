@@ -2,6 +2,7 @@
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local MarketplaceService = game:GetService("MarketplaceService")
 local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
 local Config = require(ReplicatedStorage.Shared.Config)
 local Ui = require(script.Parent.Ui)
 local new = Ui.new
@@ -147,6 +148,28 @@ function Hud.difficulty()
 	Ui.modal({ title = "Dificuldade", text = "Vale só para você: cada músico da banda escolhe a sua.", buttons = buttons })
 end
 
+function Hud.controls()
+	local cur = Hud.data and Hud.data.input or "pad"
+	local text = table.concat({
+		"<b>Teclado</b> (sempre funciona): trilhas A S D F G ou 1 a 5 · Overdrive Espaço · Sair Backspace",
+		"<b>Controle comum</b>: trilhas ◀ ▲ X Y B (ou LT LB RB RT) · Overdrive A ou ▼ · Sair Select",
+		"<b>Guitarra</b>: segure os trastes e <b>palhete</b> para tocar · Overdrive no Back/Select ou inclinando a guitarra · Sair: segure Back por 2 s",
+		"<font color='#bfb3a5'>Guitarras compatíveis: as que o PC reconhece como controle de Xbox (modelos para Xbox 360 com fio ou com o receptor). Guitarras de PlayStation ou Wii, em geral, o Roblox não reconhece. No celular a guitarra não funciona.</font>",
+	}, "<br/>")
+	Ui.modal({
+		title = "Controles",
+		text = text,
+		buttons = {
+			{ text = (cur == "pad" and "▶ " or "") .. "Controle comum / teclado", cb = function()
+				Remotes.SetInput:FireServer("pad")
+			end },
+			{ text = (cur == "guitar" and "▶ " or "") .. "Guitarra (trastes + palheta)", cb = function()
+				Remotes.SetInput:FireServer("guitar")
+			end },
+		},
+	})
+end
+
 local function shop()
 	local buttons = {}
 	for _, v in pairs(Config.Monetization.GamePasses) do
@@ -213,7 +236,7 @@ function Hud.init(remotes)
 	new("UISizeConstraint", { MaxSize = Vector2.new(420, 260), Parent = toasts })
 	new("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder, Parent = toasts })
 
-	buttons = new("Frame", { BackgroundTransparency = 1, AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -10, 0, 50), Size = UDim2.fromOffset(170, 220), Parent = gui })
+	buttons = new("Frame", { BackgroundTransparency = 1, AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -10, 0, 50), Size = UDim2.fromOffset(170, 260), Parent = gui })
 	new("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder, Parent = buttons })
 	local function btn(text, order, cb)
 		local b = Ui.button(text, cb, { Size = UDim2.new(1, 0, 0, 38), LayoutOrder = order, TextSize = 15, BackgroundTransparency = 0.1 })
@@ -226,7 +249,8 @@ function Hud.init(remotes)
 		end
 	end)
 	btn("Dificuldade", 2, Hud.difficulty)
-	soloBtn = btn("Jogar sozinho", 3, function()
+	btn("Controles", 3, Hud.controls)
+	soloBtn = btn("Jogar sozinho", 4, function()
 		if workspace:GetAttribute("Solo") then
 			Ui.modal({ title = "Voltar ao público", text = "Você vai para um servidor aberto, com outros jogadores. Seu progresso vai junto.", buttons = { { text = "Ir agora", cb = function()
 				Remotes.PlaySolo:FireServer("public")
@@ -238,9 +262,17 @@ function Hud.init(remotes)
 		end
 	end)
 	if hasShop() then
-		btn("Loja", 4, shop)
+		btn("Loja", 5, shop)
 	end
 	refreshSolo()
+	local hinted = false
+	local function gamepadHint()
+		if not hinted and Hud.data and Hud.data.input ~= "guitar" then
+			hinted = true
+			Hud.toast("Controle conectado! Se for uma guitarra de jogo de ritmo, escolha o modo Guitarra no botão Controles.")
+		end
+	end
+	UserInputService.GamepadConnected:Connect(gamepadHint)
 	workspace:GetAttributeChangedSignal("Solo"):Connect(refreshSolo)
 end
 

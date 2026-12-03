@@ -30,7 +30,14 @@ No Studio: **File → Game Settings → Security → Enable Studio Access to API
 | 10 | Com 2 jogadores: **Banda → Criar banda**, depois **Convidar jogador** | O outro recebe o convite; ao aceitar, os dois sobem juntos ao palco, cada um com seu instrumento |
 | 11 | Botão **Jogar sozinho** | No Studio aparece um aviso (só funciona com o jogo publicado). **Sem banda você já toca sozinho normalmente** |
 
-Controle (gamepad): trilhas = D-pad esquerda, D-pad cima, X, Y, B · Overdrive = R1 · Sair = Select. No celular aparecem botões na tela.
+| 12 | Com um controle (Xbox ou compatível) conectado, botão **Controles → Controle comum** | Trilhas: ◀ ▲ X Y B (ou LT LB RB RT) · Overdrive: A ou ▼ · Sair: Select |
+| 13 | Com uma **guitarra** de jogo de ritmo, botão **Controles → Guitarra** | Segure o traste e **palhete** para tocar. Acordes exigem todos os trastes do acorde. Overdrive: Back/Select ou inclinar a guitarra. Sair: segure Back por 2 s |
+
+No celular aparecem botões na tela. O teclado funciona sempre, em qualquer modo.
+
+### Guitarras compatíveis
+
+O Roblox reconhece guitarras que o PC enxerga como **controle de Xbox**: modelos para **Xbox 360** (com fio, ou sem fio com o receptor para PC) e alguns para Xbox One. No modo Guitarra os botões são: Verde = A, Vermelho = B, Amarelo = Y, Azul = X, Laranja = LB, palheta = direcional ▲/▼. Guitarras de PlayStation ou Wii, em geral, **não** são reconhecidas pelo Roblox. Se tiver uma, me diga o modelo e o que acontece ao apertar os botões.
 
 **Ao me mandar um problema**, diga: o número do passo, o que você esperava e o que aconteceu. Se possível, mande um print da tela e da janela **Output** (aba View → Output), porque ela mostra os erros em vermelho.
 

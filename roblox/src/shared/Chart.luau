@@ -198,6 +198,58 @@ function Chart.stars(acc)
 	return 1
 end
 
+-- Palhetada no modo guitarra: com os trastes "held" (held[lane0] = true) segurados no instante t,
+-- devolve os índices das notas acertadas (nota simples ou acorde inteiro) ou nil se errou.
+-- Nota simples: o traste mais alto segurado tem que ser o da nota (segurar trastes mais baixos é permitido).
+-- Acorde: os trastes segurados têm que ser exatamente os do acorde.
+function Chart.strumMatch(c, hits, held, t, from)
+	local W = c.window
+	local target = nil
+	for i = from or 1, c.total do
+		local n = c.notes[i]
+		if n.t - t > W then
+			break
+		end
+		if not hits[i] and n.t >= t - W then
+			target = n.t
+			break
+		end
+	end
+	if not target then
+		return nil
+	end
+	local idx, need = {}, {}
+	for i = from or 1, c.total do
+		local n = c.notes[i]
+		if n.t > target + 1e-6 then
+			break
+		end
+		if not hits[i] and math.abs(n.t - target) < 1e-6 then
+			table.insert(idx, i)
+			need[n.lane] = true
+		end
+	end
+	local highest = -1
+	for ln = 0, c.lanes - 1 do
+		if held[ln] then
+			highest = ln
+		end
+	end
+	if #idx == 1 then
+		local ln = c.notes[idx[1]].lane
+		if held[ln] and highest == ln then
+			return idx
+		end
+		return nil
+	end
+	for ln = 0, c.lanes - 1 do
+		if (held[ln] == true) ~= (need[ln] == true) then
+			return nil
+		end
+	end
+	return idx
+end
+
 -- O servidor só aceita um acerto se ele chegar depois da nota existir e dentro de uma tolerância de rede.
 function Chart.validHit(c, index, songTimeAtServer, already)
 	local n = c.notes[index]

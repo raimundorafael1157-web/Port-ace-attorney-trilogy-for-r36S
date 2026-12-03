@@ -49,6 +49,7 @@ function PlayerData.sync(p)
 		xp = prof.xp,
 		skill = Rules.skill(prof.xp),
 		diff = prof.diff,
+		input = prof.input,
 		best = prof.best,
 		missions = prof.missions,
 		objective = Rules.objective(prof),

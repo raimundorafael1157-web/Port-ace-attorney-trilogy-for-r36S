@@ -15,6 +15,7 @@ local NAMES = {
 	"GigState", -- servidor -> clientes: placar da banda e animação da plateia
 	"GigEnd", -- servidor -> cliente: resultado
 	"SetDifficulty", -- cliente -> servidor
+	"SetInput", -- cliente -> servidor: tipo de controle (controle comum ou guitarra)
 	"PlaySolo", -- cliente -> servidor: ir para um servidor privado só seu
 }
 

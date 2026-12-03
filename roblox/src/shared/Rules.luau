@@ -12,6 +12,7 @@ function Rules.defaultProfile()
 		rep = 0,
 		xp = 0,
 		diff = 1,
+		input = "pad", -- "pad" = controle comum, "guitar" = guitarra estilo jogo de ritmo
 		best = {}, -- melhores estrelas por local
 		cool = {}, -- último show por local (os.time)
 		busk = { n = 0, t = 0 },

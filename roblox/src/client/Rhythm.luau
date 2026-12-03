@@ -17,16 +17,30 @@ local Remotes, Hud
 local player = Players.LocalPlayer
 
 local HIT_Y = 0.86 -- altura da linha de acerto na pista (proporção)
-local KEYS = {
-	{ Enum.KeyCode.A, Enum.KeyCode.One, Enum.KeyCode.DPadLeft },
-	{ Enum.KeyCode.S, Enum.KeyCode.Two, Enum.KeyCode.DPadUp },
-	{ Enum.KeyCode.D, Enum.KeyCode.Three, Enum.KeyCode.ButtonX },
-	{ Enum.KeyCode.F, Enum.KeyCode.Four, Enum.KeyCode.ButtonY },
-	{ Enum.KeyCode.G, Enum.KeyCode.Five, Enum.KeyCode.ButtonB },
-}
+local K = Enum.KeyCode
+-- Teclado funciona sempre, nos dois modos.
+local KEYBOARD = { { K.A, K.One }, { K.S, K.Two }, { K.D, K.Three }, { K.F, K.Four }, { K.G, K.Five } }
 local KEY_LABEL = { "A", "S", "D", "F", "G" }
-local OD_KEYS = { Enum.KeyCode.Space, Enum.KeyCode.ButtonR1, Enum.KeyCode.ButtonL1, Enum.KeyCode.ButtonR2, Enum.KeyCode.ButtonL2 }
-local QUIT_KEYS = { Enum.KeyCode.Backspace, Enum.KeyCode.ButtonSelect }
+local OD_KEYBOARD = { K.Space }
+local QUIT_KEYBOARD = { K.Backspace }
+
+-- Modo "pad" (controle comum): cada botão toca uma trilha direto.
+local PAD_LANES = { { K.DPadLeft, K.ButtonL2 }, { K.DPadUp, K.ButtonL1 }, { K.ButtonX, K.ButtonR1 }, { K.ButtonY, K.ButtonR2 }, { K.ButtonB } }
+local PAD_OD = { K.ButtonA, K.DPadDown, K.ButtonL3, K.ButtonR3 }
+local PAD_QUIT = { K.ButtonSelect }
+local PAD_LABEL = { "◀/LT", "▲/LB", "X/RB", "Y/RT", "B" }
+
+-- Modo "guitar" (guitarras de jogo de ritmo que o PC reconhece como controle de Xbox):
+-- segura os trastes e palheta (a palheta é o direcional para cima/baixo).
+-- Verde = A, Vermelho = B, Amarelo = Y, Azul = X, Laranja = LB. Star power/Overdrive = Back (Select) ou inclinar a guitarra.
+local FRETS = { K.ButtonA, K.ButtonB, K.ButtonY, K.ButtonX, K.ButtonL1 }
+local STRUM = { K.DPadUp, K.DPadDown }
+local GTR_OD = { K.ButtonSelect }
+local QUIT_HOLD = 2 -- segurar Back/Select por 2 s sai do show no modo guitarra
+
+local function inputMode()
+	return Hud.data and Hud.data.input == "guitar" and "guitar" or "pad"
+end
 
 local function controls()
 	local ok, pm = pcall(function()
@@ -90,8 +104,11 @@ local function buildGui(g)
 		})
 		Ui.corner(pad, 27)
 		Ui.stroke(pad, Ui.LANE[i], 3)
-		local keyLabel = UserInputService.GamepadEnabled and "" or KEY_LABEL[i]
-		Ui.label(keyLabel, 18, { Size = UDim2.fromScale(1, 1), Font = Enum.Font.GothamBlack, ZIndex = 3, Parent = pad })
+		local keyLabel = KEY_LABEL[i]
+		if UserInputService.GamepadEnabled then
+			keyLabel = g.mode == "guitar" and "" or PAD_LABEL[i]
+		end
+		Ui.label(keyLabel, #keyLabel > 1 and 12 or 18, { Size = UDim2.fromScale(1, 1), Font = Enum.Font.GothamBlack, ZIndex = 3, Parent = pad })
 		g.pads[i] = pad
 	end
 	g.noteLayer = new("Frame", { BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), ZIndex = 4, Parent = hw })
@@ -117,7 +134,11 @@ local function buildGui(g)
 		return fill
 	end
 	g.fMeter = bar(4, "DESEMPENHO", Ui.C.green)
-	g.fOd = bar(6, "OVERDRIVE (" .. (UserInputService.GamepadEnabled and "R1" or "Espaço") .. ")", Ui.C.blue)
+	local odHint = "Espaço"
+	if UserInputService.GamepadEnabled then
+		odHint = g.mode == "guitar" and "Back ou incline" or "A"
+	end
+	g.fOd = bar(6, "OVERDRIVE (" .. odHint .. ")", Ui.C.blue)
 	g.lTime = line(8, 15, Ui.C.mute)
 
 	-- placar da banda (vem do servidor)
@@ -131,7 +152,11 @@ local function buildGui(g)
 	g.feedback = Ui.label("", 30, { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, 0, 0.3, 0), Size = UDim2.fromOffset(300, 40), Font = Enum.Font.Bangers, TextColor3 = Ui.C.blue, TextStrokeTransparency = 0.2, ZIndex = 10, Parent = gui })
 
 	-- sair
-	local quit = Ui.button("Sair (" .. (UserInputService.GamepadEnabled and "Select" or "Backspace") .. ")", function()
+	local quitHint = "Backspace"
+	if UserInputService.GamepadEnabled then
+		quitHint = g.mode == "guitar" and "segure Back" or "Select"
+	end
+	local quit = Ui.button("Sair (" .. quitHint .. ")", function()
 		Rhythm.quit()
 	end, { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -10, 0, 8), Size = UDim2.fromOffset(150, 34), TextSize = 14, Selectable = false })
 	quit.Parent = gui
@@ -280,7 +305,7 @@ local function flashPad(g, lane, good)
 	pad.Size = UDim2.fromOffset(good and 62 or 54, good and 62 or 54)
 	task.delay(0.09, function()
 		if pad.Parent then
-			pad.BackgroundTransparency = 0.75
+			pad.BackgroundTransparency = g.held[lane] and 0.35 or 0.75
 			pad.Size = UDim2.fromOffset(54, 54)
 		end
 	end)
@@ -312,6 +337,35 @@ function Rhythm.press(lane)
 		flashPad(g, lane, true)
 	else
 		flashPad(g, lane, false)
+	end
+end
+
+-- palhetada (modo guitarra): acerta a nota/acorde se os trastes certos estiverem segurados
+function Rhythm.strum()
+	local g = Rhythm.active
+	if not g or g.ended then
+		return
+	end
+	local held, any = {}, false
+	for i = 1, g.chart.lanes do
+		if g.held[i] then
+			held[i - 1] = true
+			any = true
+		end
+	end
+	local got = Chart.strumMatch(g.chart, g.hits, held, songTime(g), g.firstVisible)
+	if got then
+		for _, idx in ipairs(got) do
+			g.hits[idx] = true
+			table.insert(g.pendingHits, idx)
+			flashPad(g, g.chart.notes[idx].lane + 1, true)
+		end
+	elseif any then
+		for i = 1, g.chart.lanes do
+			if g.held[i] then
+				flashPad(g, i, false)
+			end
+		end
 	end
 end
 
@@ -385,38 +439,93 @@ local function updateStats(g, t)
 end
 
 -- ===== entrada =====
-local function bindInput()
-	for i = 1, 5 do
-		ContextActionService:BindActionAtPriority("RotB_Lane" .. i, function(_, state)
-			if state == Enum.UserInputState.Begin then
-				local g = Rhythm.active
-				if g and i <= g.chart.lanes then
-					Rhythm.press(i)
-				end
-			end
-			return Enum.ContextActionResult.Sink
-		end, false, 3000, table.unpack(KEYS[i]))
+local ACTIONS = {}
+local function bind(name, keys, fn)
+	if #keys == 0 then
+		return
 	end
-	ContextActionService:BindActionAtPriority("RotB_OD", function(_, state)
+	table.insert(ACTIONS, name)
+	ContextActionService:BindActionAtPriority(name, function(_, state, input)
+		fn(state, input)
+		return Enum.ContextActionResult.Sink
+	end, false, 3000, table.unpack(keys))
+end
+
+local function merge(a, b)
+	local out = {}
+	for _, k in ipairs(a) do
+		table.insert(out, k)
+	end
+	for _, k in ipairs(b or {}) do
+		table.insert(out, k)
+	end
+	return out
+end
+
+local function bindInput(g)
+	local guitar = g.mode == "guitar"
+	for i = 1, 5 do
+		-- teclado (e controle comum) tocam a trilha direto
+		bind("RotB_Lane" .. i, merge(KEYBOARD[i], (not guitar) and PAD_LANES[i] or nil), function(state)
+			if state == Enum.UserInputState.Begin and i <= g.chart.lanes then
+				Rhythm.press(i)
+			end
+		end)
+		if guitar then
+			bind("RotB_Fret" .. i, { FRETS[i] }, function(state)
+				g.held[i] = state == Enum.UserInputState.Begin or state == Enum.UserInputState.Change
+				local pad = g.pads[i]
+				if pad and i <= g.chart.lanes then
+					pad.BackgroundTransparency = g.held[i] and 0.35 or 0.75
+				end
+			end)
+		end
+	end
+	if guitar then
+		bind("RotB_Strum", STRUM, function(state)
+			if state == Enum.UserInputState.Begin then
+				Rhythm.strum()
+			end
+		end)
+		bind("RotB_ODGtr", GTR_OD, function(state)
+			if state == Enum.UserInputState.Begin then
+				g.selectDown = os.clock()
+				Rhythm.overdrive()
+			elseif state == Enum.UserInputState.End or state == Enum.UserInputState.Cancel then
+				g.selectDown = nil
+			end
+		end)
+		-- inclinar a guitarra para cima (sensor que a maioria das guitarras manda como analógico direito)
+		g.tiltConn = UserInputService.InputChanged:Connect(function(input)
+			if input.KeyCode == K.Thumbstick2 then
+				local y = input.Position.Y
+				if g.lastTilt and g.lastTilt < 0.5 and y > 0.85 then
+					Rhythm.overdrive()
+				end
+				g.lastTilt = y
+			end
+		end)
+	end
+	bind("RotB_OD", merge(OD_KEYBOARD, (not guitar) and PAD_OD or nil), function(state)
 		if state == Enum.UserInputState.Begin then
 			Rhythm.overdrive()
 		end
-		return Enum.ContextActionResult.Sink
-	end, false, 3000, table.unpack(OD_KEYS))
-	ContextActionService:BindActionAtPriority("RotB_Quit", function(_, state)
+	end)
+	bind("RotB_Quit", merge(QUIT_KEYBOARD, (not guitar) and PAD_QUIT or nil), function(state)
 		if state == Enum.UserInputState.Begin then
 			Rhythm.quit()
 		end
-		return Enum.ContextActionResult.Sink
-	end, false, 3000, table.unpack(QUIT_KEYS))
+	end)
 end
 
-local function unbindInput()
-	for i = 1, 5 do
-		ContextActionService:UnbindAction("RotB_Lane" .. i)
+local function unbindInput(g)
+	for _, name in ipairs(ACTIONS) do
+		ContextActionService:UnbindAction(name)
 	end
-	ContextActionService:UnbindAction("RotB_OD")
-	ContextActionService:UnbindAction("RotB_Quit")
+	ACTIONS = {}
+	if g.tiltConn then
+		g.tiltConn:Disconnect()
+	end
 end
 
 -- ===== ciclo de vida =====
@@ -429,7 +538,7 @@ local function cleanup(g)
 	if g.conn then
 		g.conn:Disconnect()
 	end
-	unbindInput()
+	unbindInput(g)
 	if g.sound then
 		g.sound:Stop()
 		g.sound:Destroy()
@@ -477,12 +586,14 @@ function Rhythm.start(data)
 		frames = {},
 		firstVisible = 1,
 		ended = false,
+		mode = inputMode(),
+		held = {},
 	}
 	Rhythm.active = g
 	Hud.setVisible(false)
 	buildGui(g)
 	setupAudio(g)
-	bindInput()
+	bindInput(g)
 	g.controls = controls()
 	if g.controls then
 		g.controls:Disable()
@@ -509,6 +620,10 @@ function Rhythm.start(data)
 		cam.CFrame = data.camera * CFrame.new(0, -0.25 * math.exp(-b * 6), 0)
 		updateAudio(g, t)
 		drawNotes(g, t)
+		if g.selectDown and os.clock() - g.selectDown >= QUIT_HOLD then
+			g.selectDown = nil
+			Rhythm.quit()
+		end
 		acc = acc + dt
 		if acc >= 0.1 then
 			acc = 0

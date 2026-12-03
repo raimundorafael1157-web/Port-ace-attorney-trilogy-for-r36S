@@ -426,6 +426,13 @@ function Gigs.init(city)
 			PlayerData.sync(p)
 		end
 	end)
+	Remotes.SetInput.OnServerEvent:Connect(function(p, mode)
+		local prof = PlayerData.get(p)
+		if prof and (mode == "pad" or mode == "guitar") then
+			prof.input = mode
+			PlayerData.sync(p)
+		end
+	end)
 	Players.PlayerRemoving:Connect(quit)
 	task.spawn(function()
 		while true do
